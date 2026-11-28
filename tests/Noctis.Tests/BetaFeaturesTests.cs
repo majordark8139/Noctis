@@ -122,11 +122,34 @@ public class BetaFeaturesTests : IDisposable
         Assert.Equal(VideoBackdrop.SyncAction.None, cooled.Action);
         Assert.Equal(1.0, cooled.RateMultiplier, precision: 3);
 
-        // Outside cooldown, typical GOP keyframe offset (<= 2200ms): smoothly nudge rate instead of hard-seeking.
-        var nudged = VideoBackdrop.ResolveLoopSyncedDecision(
+        // Outside cooldown, typical GOP keyframe offset (<= 2200ms): keep 1.0x rate instead of
+        // hard-seeking or clock-bending (which causes LibVLC 3 vout ~30ms judder).
+        var steady = VideoBackdrop.ResolveLoopSyncedDecision(
             rawSeek, timeMs: 13800, lengthMs: 20000, force: false, loopWithTrack: true, msSinceLastSeek: 3000, lastSeekTargetMs: 10000);
-        Assert.Equal(VideoBackdrop.SyncAction.None, nudged.Action);
-        Assert.Equal(1.03, nudged.RateMultiplier, precision: 3);
+        Assert.Equal(VideoBackdrop.SyncAction.None, steady.Action);
+        Assert.Equal(1.0, steady.RateMultiplier, precision: 3);
+
+        // Also strip 1.03x/0.97x rate nudges from EvaluateSync during loop playback.
+        var rawNudge = new VideoBackdrop.SyncDecision(VideoBackdrop.SyncAction.None, 14000, 1.03);
+        var stabilized = VideoBackdrop.ResolveLoopSyncedDecision(
+            rawNudge, timeMs: 13900, lengthMs: 20000, force: false, loopWithTrack: true, msSinceLastSeek: 3000, lastSeekTargetMs: 10000);
+        Assert.Equal(VideoBackdrop.SyncAction.None, stabilized.Action);
+        Assert.Equal(1.0, stabilized.RateMultiplier, precision: 3);
+
+        // Post-seek frame filter drops up to N transitional macroblock frames within window,
+        // and immediately disarms when paused or window expires.
+        int dropCount = 2;
+        Assert.True(VideoDecodeSession.ShouldSuppressPostSeekFrame(ref dropCount, nowTick: 1050, suppressUntilTick: 1280, paused: false));
+        Assert.True(VideoDecodeSession.ShouldSuppressPostSeekFrame(ref dropCount, nowTick: 1090, suppressUntilTick: 1280, paused: false));
+        Assert.False(VideoDecodeSession.ShouldSuppressPostSeekFrame(ref dropCount, nowTick: 1130, suppressUntilTick: 1280, paused: false));
+
+        int expiredCount = 3;
+        Assert.False(VideoDecodeSession.ShouldSuppressPostSeekFrame(ref expiredCount, nowTick: 1300, suppressUntilTick: 1280, paused: false));
+        Assert.Equal(0, expiredCount);
+
+        int pausedCount = 3;
+        Assert.False(VideoDecodeSession.ShouldSuppressPostSeekFrame(ref pausedCount, nowTick: 1050, suppressUntilTick: 1280, paused: true));
+        Assert.Equal(0, pausedCount);
 
         // Explicit seek / track reset (force: true) always executes immediately.
         var forced = VideoBackdrop.ResolveLoopSyncedDecision(

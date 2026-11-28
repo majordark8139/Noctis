@@ -93,6 +93,7 @@ internal sealed class VideoDecodeSession
     {
         if (_dead) return;
         _paused = paused;
+        if (paused) Interlocked.Exchange(ref _dropPostSeekFrames, 0);
         ThreadPool.QueueUserWorkItem(_ => { try { Player.SetPause(paused); } catch { } });
     }
 
@@ -100,7 +101,19 @@ internal sealed class VideoDecodeSession
     {
         if (_dead || double.IsNaN(rate) || rate <= 0) return;
         var r = (float)Math.Clamp(rate, 0.25, 4.0);
-        ThreadPool.QueueUserWorkItem(_ => { try { Player.SetRate(r); } catch { } });
+        Interlocked.Exchange(ref _syncBaseRateBits, BitConverter.DoubleToInt64Bits(r));
+        var prev = BitConverter.Int32BitsToSingle(Volatile.Read(ref _appliedRateBits));
+        if (!float.IsNaN(prev) && Math.Abs(prev - r) <= 0.005f) return;
+        Interlocked.Exchange(ref _appliedRateBits, BitConverter.SingleToInt32Bits(r));
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                if (Math.Abs(Player.Rate - r) > 0.005f)
+                    Player.SetRate(r);
+            }
+            catch { }
+        });
     }
 
     public void SyncTo(long targetMs, bool force = false, bool loopWithTrack = false, bool smoothSync = false, double baseRate = 1.0)
@@ -133,11 +146,13 @@ internal sealed class VideoDecodeSession
                 var length = Player.Length;
                 if (length > 0) Volatile.Write(ref _lengthMs, length);
 
+                var timeMs = Player.Time;
+                var lenMs = LengthMs;
                 var rawDecision = VideoBackdrop.EvaluateSync(
                     Player.State == VLCState.Ended,
-                    Player.Time,
+                    timeMs,
                     reqTarget,
-                    LengthMs,
+                    lenMs,
                     reqForce,
                     reqLoop,
                     reqSmooth,
@@ -145,13 +160,19 @@ internal sealed class VideoDecodeSession
                 var nowTick = Environment.TickCount64;
                 var msSinceSeek = _lastSeekTickMs == 0 ? long.MaxValue : nowTick - _lastSeekTickMs;
                 var decision = VideoBackdrop.ResolveLoopSyncedDecision(
-                    rawDecision, Player.Time, LengthMs, reqForce, reqLoop, msSinceSeek, _lastSeekTargetMs);
+                    rawDecision, timeMs, lenMs, reqForce, reqLoop, msSinceSeek, _lastSeekTargetMs);
 
-                if (reqSmooth)
+                if (reqSmooth && !_paused)
                 {
                     var desiredRate = (float)Math.Clamp(reqRate * decision.RateMultiplier, 0.25, 4.0);
-                    if (Math.Abs(Player.Rate - desiredRate) > 0.005f)
+                    var prevRate = BitConverter.Int32BitsToSingle(Volatile.Read(ref _appliedRateBits));
+                    if (float.IsNaN(prevRate)
+                            ? Math.Abs(Player.Rate - desiredRate) > 0.005f
+                            : Math.Abs(prevRate - desiredRate) > 0.005f)
+                    {
                         Player.SetRate(desiredRate);
+                    }
+                    Interlocked.Exchange(ref _appliedRateBits, BitConverter.SingleToInt32Bits(desiredRate));
                 }
 
                 switch (decision.Action)
@@ -159,11 +180,14 @@ internal sealed class VideoDecodeSession
                     case VideoBackdrop.SyncAction.Seek:
                         _lastSeekTickMs = Environment.TickCount64;
                         _lastSeekTargetMs = decision.TargetMs;
+                        ArmPostSeekFrameFilter(_lastSeekTickMs);
                         Player.Time = decision.TargetMs;
                         break;
                     case VideoBackdrop.SyncAction.Restart:
                         _lastSeekTickMs = Environment.TickCount64;
                         _lastSeekTargetMs = decision.TargetMs;
+                        Interlocked.Exchange(ref _appliedRateBits, BitConverter.SingleToInt32Bits(float.NaN));
+                        ArmPostSeekFrameFilter(_lastSeekTickMs);
                         Player.Stop();
                         Player.Play();
                         Player.Time = decision.TargetMs;
@@ -184,8 +208,36 @@ internal sealed class VideoDecodeSession
         }
     }
 
+    private const int PostSeekDropFrameCount = 4;
+    private const long PostSeekSuppressWindowMs = 280;
+
     private long _lastSeekTickMs;
     private long _lastSeekTargetMs = -1;
+    private int _appliedRateBits = BitConverter.SingleToInt32Bits(float.NaN);
+    private int _dropPostSeekFrames;
+    private long _suppressDisplayUntilTick;
+
+    private void ArmPostSeekFrameFilter(long nowTick)
+    {
+        Volatile.Write(ref _suppressDisplayUntilTick, nowTick + PostSeekSuppressWindowMs);
+        Volatile.Write(ref _dropPostSeekFrames, _paused ? 0 : PostSeekDropFrameCount);
+    }
+
+    internal static bool ShouldSuppressPostSeekFrame(
+        ref int remainingFrames,
+        long nowTick,
+        long suppressUntilTick,
+        bool paused)
+    {
+        var current = Volatile.Read(ref remainingFrames);
+        if (current <= 0) return false;
+        if (paused || nowTick >= suppressUntilTick)
+        {
+            Interlocked.CompareExchange(ref remainingFrames, 0, current);
+            return false;
+        }
+        return Interlocked.Decrement(ref remainingFrames) >= 0;
+    }
 
     private IntPtr OnLock(IntPtr opaque, IntPtr planes)
     {
@@ -195,7 +247,16 @@ internal sealed class VideoDecodeSession
 
     private void OnDisplay(IntPtr opaque, IntPtr picture)
     {
-        if (_framePending || _dead) return;
+        if (_dead) return;
+        if (ShouldSuppressPostSeekFrame(
+                ref _dropPostSeekFrames,
+                Environment.TickCount64,
+                Volatile.Read(ref _suppressDisplayUntilTick),
+                _paused))
+        {
+            return;
+        }
+        if (_framePending) return;
         _framePending = true;
         Marshal.Copy(_buffer, _scratch, 0, _bufferBytes);
         Dispatcher.UIThread.Post(() =>

@@ -183,8 +183,13 @@ public sealed class VideoBackdrop : Control, IVideoFeedConsumer
         long msSinceLastSeek,
         long lastSeekTargetMs)
     {
-        if (!loopWithTrack || force || decision.Action != SyncAction.Seek)
+        if (!loopWithTrack || force)
             return decision;
+
+        // Avoid LibVLC clock-bending rate nudges (0.97x/1.03x) during continuous loop-synced playback,
+        // which flush the vout picture queue on LibVLC 3 and produce ~30 ms backward reel/snap judder.
+        if (decision.Action != SyncAction.Seek)
+            return new SyncDecision(decision.Action, decision.TargetMs, 1.0);
 
         // Immediately after a seek, VLC lands on the nearest keyframe and needs time to emit clean frames.
         if (msSinceLastSeek >= 0 && msSinceLastSeek < PeriodicLoopSeekCooldownMs)
@@ -200,10 +205,8 @@ public sealed class VideoBackdrop : Control, IVideoFeedConsumer
             }
             var absDiff = Math.Abs(signedDiff);
             if (absDiff <= PeriodicLoopSeekDriftMs)
-            {
-                var nudge = absDiff > 80 ? (signedDiff > 0 ? 1.03 : 0.97) : 1.0;
-                return new SyncDecision(SyncAction.None, decision.TargetMs, nudge);
-            }
+                return new SyncDecision(SyncAction.None, decision.TargetMs, 1.0);
+
             if (lastSeekTargetMs >= 0 && Math.Abs(decision.TargetMs - lastSeekTargetMs) <= 600 && msSinceLastSeek < 5000)
                 return new SyncDecision(SyncAction.None, decision.TargetMs, 1.0);
         }
