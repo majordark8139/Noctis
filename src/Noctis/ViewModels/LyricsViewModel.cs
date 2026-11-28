@@ -4070,17 +4070,31 @@ public partial class LyricsViewModel : ViewModelBase, IDisposable
     /// </summary>
     private void FillLyricCollections(Action fillSynced, Action fillUnsynced)
     {
+        var deferHidden = _player.BetaLowOverheadTrackSwitch;
+        var generation = _searchGeneration;
         if (OpensOnSyncedTab)
         {
             fillSynced();
             AutoSelectTab();
-            fillUnsynced();
+            if (deferHidden)
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (generation == _searchGeneration) fillUnsynced();
+                }, DispatcherPriority.Background);
+            else
+                fillUnsynced();
         }
         else
         {
             fillUnsynced();
             AutoSelectTab();
-            fillSynced();
+            if (deferHidden)
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (generation == _searchGeneration) fillSynced();
+                }, DispatcherPriority.Background);
+            else
+                fillSynced();
         }
     }
 

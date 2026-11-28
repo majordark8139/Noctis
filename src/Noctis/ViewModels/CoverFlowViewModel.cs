@@ -354,7 +354,7 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
 
     partial void OnLayoutChanged(CoverFlowLayout value)
     {
-        // Only the carousel browses; any other layout shows the playing track centred.
+        RefreshCarousel();
         if (BrowseOffset == 0) return;
         BrowseOffset = 0;
         FillRow();
@@ -375,17 +375,33 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
         RefreshCarousel();
     }
 
+    private bool _refreshQueued;
+
+    private void ScheduleRefreshCarousel()
+    {
+        if (_refreshQueued) return;
+        _refreshQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _refreshQueued = false;
+            if (!_isActive) return;
+            RefreshCarousel();
+        });
+    }
+
     private void OnTrackStarted(object? sender, Track track)
     {
-        Dispatcher.UIThread.Post(RefreshCarousel);
+        if (!_isActive) return;
+        ScheduleRefreshCarousel();
     }
 
     private void OnPlayerPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (!_isActive) return;
         if (e.PropertyName is nameof(PlayerViewModel.CurrentTrack) or nameof(PlayerViewModel.State)
             or nameof(PlayerViewModel.RepeatMode))
         {
-            Dispatcher.UIThread.Post(RefreshCarousel);
+            ScheduleRefreshCarousel();
         }
     }
 
@@ -418,7 +434,7 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
     private void OnQueueChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (!_isActive) return;
-        Dispatcher.UIThread.Post(RefreshCarousel);
+        ScheduleRefreshCarousel();
     }
 
     private void RefreshCarousel()
@@ -473,22 +489,22 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
         OffPreviousTrack = history.Count > 3 ? history[3] : null;
         OffPreviousArtworkPath = OffPreviousTrack?.AlbumArtworkPath;
 
-        Prev5Track = history.Count > 4 ? history[4] : null;
+        Prev5Track = IsCollageMode && history.Count > 4 ? history[4] : null;
         Prev5ArtworkPath = Prev5Track?.AlbumArtworkPath;
 
-        Prev6Track = history.Count > 5 ? history[5] : null;
+        Prev6Track = IsCollageMode && history.Count > 5 ? history[5] : null;
         Prev6ArtworkPath = Prev6Track?.AlbumArtworkPath;
 
-        Prev7Track = history.Count > 6 ? history[6] : null;
+        Prev7Track = IsCollageMode && history.Count > 6 ? history[6] : null;
         Prev7ArtworkPath = Prev7Track?.AlbumArtworkPath;
 
-        Prev8Track = history.Count > 7 ? history[7] : null;
+        Prev8Track = IsCollageMode && history.Count > 7 ? history[7] : null;
         Prev8ArtworkPath = Prev8Track?.AlbumArtworkPath;
 
-        Prev9Track = history.Count > 8 ? history[8] : null;
+        Prev9Track = IsCollageMode && history.Count > 8 ? history[8] : null;
         Prev9ArtworkPath = Prev9Track?.AlbumArtworkPath;
 
-        Prev10Track = history.Count > 9 ? history[9] : null;
+        Prev10Track = IsCollageMode && history.Count > 9 ? history[9] : null;
         Prev10ArtworkPath = Prev10Track?.AlbumArtworkPath;
 
         // Next items from UpNext queue
@@ -501,49 +517,52 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
         EdgeNextTrack = upNext.Count > 2 ? upNext[2] : null;
         EdgeNextArtworkPath = EdgeNextTrack?.AlbumArtworkPath;
 
-        OffNextTrack = upNext.Count > 3 ? upNext[3] : null;
-        OffNextArtworkPath = OffNextTrack?.AlbumArtworkPath;
+        if (IsCollageMode)
+        {
+            OffNextTrack = upNext.Count > 3 ? upNext[3] : null;
+            OffNextArtworkPath = OffNextTrack?.AlbumArtworkPath;
 
-        Next5Track = upNext.Count > 4 ? upNext[4] : null;
-        Next5ArtworkPath = Next5Track?.AlbumArtworkPath;
+            Next5Track = upNext.Count > 4 ? upNext[4] : null;
+            Next5ArtworkPath = Next5Track?.AlbumArtworkPath;
 
-        Next6Track = upNext.Count > 5 ? upNext[5] : null;
-        Next6ArtworkPath = Next6Track?.AlbumArtworkPath;
+            Next6Track = upNext.Count > 5 ? upNext[5] : null;
+            Next6ArtworkPath = Next6Track?.AlbumArtworkPath;
 
-        Next7Track = upNext.Count > 6 ? upNext[6] : null;
-        Next7ArtworkPath = Next7Track?.AlbumArtworkPath;
+            Next7Track = upNext.Count > 6 ? upNext[6] : null;
+            Next7ArtworkPath = Next7Track?.AlbumArtworkPath;
 
-        Next8Track = upNext.Count > 7 ? upNext[7] : null;
-        Next8ArtworkPath = Next8Track?.AlbumArtworkPath;
+            Next8Track = upNext.Count > 7 ? upNext[7] : null;
+            Next8ArtworkPath = Next8Track?.AlbumArtworkPath;
 
-        Next9Track = upNext.Count > 8 ? upNext[8] : null;
-        Next9ArtworkPath = Next9Track?.AlbumArtworkPath;
+            Next9Track = upNext.Count > 8 ? upNext[8] : null;
+            Next9ArtworkPath = Next9Track?.AlbumArtworkPath;
 
-        Next10Track = upNext.Count > 9 ? upNext[9] : null;
-        Next10ArtworkPath = Next10Track?.AlbumArtworkPath;
+            Next10Track = upNext.Count > 9 ? upNext[9] : null;
+            Next10ArtworkPath = Next10Track?.AlbumArtworkPath;
 
-        // Collage-only slots +11..+23 (artwork bound directly off the Track in the view).
-        Next11Track = upNext.Count > 10 ? upNext[10] : null;
-        Next12Track = upNext.Count > 11 ? upNext[11] : null;
-        Next13Track = upNext.Count > 12 ? upNext[12] : null;
-        Next14Track = upNext.Count > 13 ? upNext[13] : null;
-        Next15Track = upNext.Count > 14 ? upNext[14] : null;
-        Next16Track = upNext.Count > 15 ? upNext[15] : null;
-        Next17Track = upNext.Count > 16 ? upNext[16] : null;
-        Next18Track = upNext.Count > 17 ? upNext[17] : null;
-        Next19Track = upNext.Count > 18 ? upNext[18] : null;
-        Next20Track = upNext.Count > 19 ? upNext[19] : null;
-        Next21Track = upNext.Count > 20 ? upNext[20] : null;
-        Next22Track = upNext.Count > 21 ? upNext[21] : null;
-        Next23Track = upNext.Count > 22 ? upNext[22] : null;
-        Next24Track = upNext.Count > 23 ? upNext[23] : null;
-        Next25Track = upNext.Count > 24 ? upNext[24] : null;
-        Next26Track = upNext.Count > 25 ? upNext[25] : null;
-        Next27Track = upNext.Count > 26 ? upNext[26] : null;
-        Next28Track = upNext.Count > 27 ? upNext[27] : null;
-        Next29Track = upNext.Count > 28 ? upNext[28] : null;
-        Next30Track = upNext.Count > 29 ? upNext[29] : null;
-        Next31Track = upNext.Count > 30 ? upNext[30] : null;
+            // Collage-only slots +11..+31 (artwork bound directly off the Track in the view).
+            Next11Track = upNext.Count > 10 ? upNext[10] : null;
+            Next12Track = upNext.Count > 11 ? upNext[11] : null;
+            Next13Track = upNext.Count > 12 ? upNext[12] : null;
+            Next14Track = upNext.Count > 13 ? upNext[13] : null;
+            Next15Track = upNext.Count > 14 ? upNext[14] : null;
+            Next16Track = upNext.Count > 15 ? upNext[15] : null;
+            Next17Track = upNext.Count > 16 ? upNext[16] : null;
+            Next18Track = upNext.Count > 17 ? upNext[17] : null;
+            Next19Track = upNext.Count > 18 ? upNext[18] : null;
+            Next20Track = upNext.Count > 19 ? upNext[19] : null;
+            Next21Track = upNext.Count > 20 ? upNext[20] : null;
+            Next22Track = upNext.Count > 21 ? upNext[21] : null;
+            Next23Track = upNext.Count > 22 ? upNext[22] : null;
+            Next24Track = upNext.Count > 23 ? upNext[23] : null;
+            Next25Track = upNext.Count > 24 ? upNext[24] : null;
+            Next26Track = upNext.Count > 25 ? upNext[25] : null;
+            Next27Track = upNext.Count > 26 ? upNext[26] : null;
+            Next28Track = upNext.Count > 27 ? upNext[27] : null;
+            Next29Track = upNext.Count > 28 ? upNext[28] : null;
+            Next30Track = upNext.Count > 29 ? upNext[29] : null;
+            Next31Track = upNext.Count > 30 ? upNext[30] : null;
+        }
 
         FillRow();
         var newFocused = FocusedSlot.Track;
