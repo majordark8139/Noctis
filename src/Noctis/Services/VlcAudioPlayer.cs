@@ -250,6 +250,31 @@ public class VlcAudioPlayer : IAudioPlayer, IOpenFileHolder
     // resolver. Null = follow the Windows default. Set at construction from
     // OutputDeviceAtLaunch; changed at runtime via SetOutputDevice.
     private volatile string? _outputDeviceId;
+    private volatile string? _cachedDeviceIdForName;
+    private volatile string? _cachedOutputDeviceName;
+    private int _deviceNameResolveInFlight;
+
+    private string? GetCachedOutputDeviceName(string? deviceId)
+    {
+        if (string.IsNullOrEmpty(deviceId)) return null;
+        if (string.Equals(deviceId, _cachedDeviceIdForName, StringComparison.Ordinal))
+            return _cachedOutputDeviceName;
+        if (Interlocked.Exchange(ref _deviceNameResolveInFlight, 1) == 0)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var name = AudioOutputDeviceCatalog.NameOf(deviceId);
+                    _cachedOutputDeviceName = name;
+                    _cachedDeviceIdForName = deviceId;
+                }
+                catch { }
+                finally { Volatile.Write(ref _deviceNameResolveInFlight, 0); }
+            });
+        }
+        return _cachedOutputDeviceName;
+    }
     // Output mode the players are currently WIRED for (set by
     // RebuildOutputModeLocked). Lets queued SetExclusiveMode workers coalesce:
     // each executes against the latest desired mode and no-ops when the players
@@ -1941,8 +1966,8 @@ public class VlcAudioPlayer : IAudioPlayer, IOpenFileHolder
     {
         get
         {
-            // The pinned device (Settings → Output Device), when one is set and alive.
-            var device = AudioOutputDeviceCatalog.NameOf(_outputDeviceId);
+            // The pinned device (Settings → Output Device), when one is set and alive (cached off UI thread).
+            var device = GetCachedOutputDeviceName(_outputDeviceId);
             var suffix = string.IsNullOrEmpty(device) ? "" : $" ({device})";
             if (_exclusiveModeEnabled && _exclusiveOut is { } sink)
             {
@@ -2066,6 +2091,9 @@ public class VlcAudioPlayer : IAudioPlayer, IOpenFileHolder
         deviceId = NormalizeOutputDeviceId(deviceId);
         if (string.Equals(deviceId, _outputDeviceId, StringComparison.Ordinal)) return;
         _outputDeviceId = deviceId;
+        _cachedDeviceIdForName = null;
+        _cachedOutputDeviceName = null;
+        _ = GetCachedOutputDeviceName(deviceId);
         DebugLogger.Info(DebugLogger.Category.Playback, "Audio.Setting",
             $"outputDevice={(deviceId == null ? "default" : deviceId)}");
 

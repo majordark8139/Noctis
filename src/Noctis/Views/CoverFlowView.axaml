@@ -171,42 +171,34 @@
 
     <Grid RowDefinitions="*">
 
-        <!-- Blurred background: the CURRENT cover, heavily blurred and darkened, behind
-             every layout (carousel, cascade and, since GitHub #153, the collage). Two
-             stacked copies: on a track change the code-behind points the hidden one at the new cover and swaps their opacities,
-             and the Opacity transitions crossfade them (CrossfadeBackground). Both decode
-             at 768 so they share the centre card's ArtworkCache entry. -->
+        <!-- Blurred background: the CURRENT cover, pre-blurred once per artwork off the UI
+             thread (no live BlurEffect) behind every layout. Two stacked Image copies swap
+             opacities via CrossfadeBackground while keeping the 0.4s opacity crossfade. -->
         <Panel x:Name="BlurredBackground" Grid.Row="0" IsHitTestVisible="False">
-            <ctrl:CachedImage x:Name="BackgroundArtA"
-                              DecodeWidth="768"
-                              Stretch="UniformToFill"
-                              Opacity="0"
-                              HorizontalAlignment="Stretch"
-                              VerticalAlignment="Stretch">
-                <ctrl:CachedImage.Effect>
-                    <BlurEffect Radius="48" />
-                </ctrl:CachedImage.Effect>
-                <ctrl:CachedImage.Transitions>
+            <Image x:Name="BackgroundArtA"
+                   Stretch="UniformToFill"
+                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                   Opacity="0"
+                   HorizontalAlignment="Stretch"
+                   VerticalAlignment="Stretch">
+                <Image.Transitions>
                     <Transitions>
                         <DoubleTransition Property="Opacity" Duration="0:0:0.4" />
                     </Transitions>
-                </ctrl:CachedImage.Transitions>
-            </ctrl:CachedImage>
-            <ctrl:CachedImage x:Name="BackgroundArtB"
-                              DecodeWidth="768"
-                              Stretch="UniformToFill"
-                              Opacity="0"
-                              HorizontalAlignment="Stretch"
-                              VerticalAlignment="Stretch">
-                <ctrl:CachedImage.Effect>
-                    <BlurEffect Radius="48" />
-                </ctrl:CachedImage.Effect>
-                <ctrl:CachedImage.Transitions>
+                </Image.Transitions>
+            </Image>
+            <Image x:Name="BackgroundArtB"
+                   Stretch="UniformToFill"
+                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                   Opacity="0"
+                   HorizontalAlignment="Stretch"
+                   VerticalAlignment="Stretch">
+                <Image.Transitions>
                     <Transitions>
                         <DoubleTransition Property="Opacity" Duration="0:0:0.4" />
                     </Transitions>
-                </ctrl:CachedImage.Transitions>
-            </ctrl:CachedImage>
+                </Image.Transitions>
+            </Image>
             <!-- Darkening wash so the light glass cards pop (both themes: the page is a
                  cover-art hero, so it darkens rather than whitens on the light theme). -->
             <Border x:Name="BackgroundOverlay" Background="#000000" Opacity="0.45" />
@@ -478,6 +470,7 @@
                                         Classes="flow-card side"
                                         ArtworkSize="300"
                                         DecodeWidth="256"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[0].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[0].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[0].Track.ArtistDisplay, FallbackValue=''}"
@@ -488,6 +481,7 @@
                                         Classes="flow-card side"
                                         ArtworkSize="300"
                                         DecodeWidth="256"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[1].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[1].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[1].Track.ArtistDisplay, FallbackValue=''}"
@@ -498,6 +492,7 @@
                                         Classes="flow-card side"
                                         ArtworkSize="300"
                                         DecodeWidth="256"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[2].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[2].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[2].Track.ArtistDisplay, FallbackValue=''}"
@@ -509,6 +504,7 @@
                     <ctrl:CoverFlowCard x:Name="SlotPrev4"
                                         Classes="flow-card side"
                                         ArtworkSize="300"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[3].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[3].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[3].Track.ArtistDisplay, FallbackValue=''}"
@@ -612,6 +608,7 @@
                     <ctrl:CoverFlowCard x:Name="SlotNext4"
                                         Classes="flow-card side"
                                         ArtworkSize="300"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[11].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[11].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[11].Track.ArtistDisplay, FallbackValue=''}"
@@ -624,6 +621,7 @@
                                         Classes="flow-card side"
                                         ArtworkSize="300"
                                         DecodeWidth="256"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[12].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[12].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[12].Track.ArtistDisplay, FallbackValue=''}"
@@ -634,6 +632,7 @@
                                         Classes="flow-card side"
                                         ArtworkSize="300"
                                         DecodeWidth="256"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[13].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[13].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[13].Track.ArtistDisplay, FallbackValue=''}"
@@ -644,6 +643,7 @@
                                         Classes="flow-card side"
                                         ArtworkSize="300"
                                         DecodeWidth="256"
+                                        CardBlurRadius="0"
                                         ArtworkPath="{Binding Row[14].Track.AlbumArtworkPath, FallbackValue={x:Null}}"
                                         Title="{Binding Row[14].Track.Title, FallbackValue=''}"
                                         Artist="{Binding Row[14].Track.ArtistDisplay, FallbackValue=''}"

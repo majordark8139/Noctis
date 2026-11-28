@@ -5014,10 +5014,13 @@ public partial class SettingsViewModel : ViewModelBase
         if (changed) Controls.MarqueeTextBlock.NotifyGlobalSettingsChanged();
     }
 
+    private bool _eqAppliedMatchesGlobal;
+
     private void ApplyEqualizer()
     {
         var (bands, preamp) = GetGraphicEqBands();
         _audioPlayer?.SetAdvancedEqualizer(EqualizerEnabled, bands, preamp);
+        _eqAppliedMatchesGlobal = true;
         _player?.RefreshSignalPath();
     }
 
@@ -5093,17 +5096,22 @@ public partial class SettingsViewModel : ViewModelBase
     /// </summary>
     public void ApplyEqPresetByName(string? presetName)
     {
-        _trackEqPresetOverride = string.IsNullOrEmpty(presetName) ? null : presetName;
+        var normalized = string.IsNullOrEmpty(presetName) ? null : presetName;
+        var hadOverride = _trackEqPresetOverride != null;
+        _trackEqPresetOverride = normalized;
         // The master switch wins over a per-track preset: off means off (GitHub #94).
-        if (string.IsNullOrEmpty(presetName) || !EqualizerEnabled)
+        if (normalized == null || !EqualizerEnabled)
         {
+            if (!hadOverride && _eqAppliedMatchesGlobal)
+                return;
             ApplyEqualizer();
             return;
         }
 
-        if (FindUserEqPreset(presetName) is { } user)
+        if (FindUserEqPreset(normalized) is { } user)
         {
             // A user preset carries its own pre-amp, so the global one does not ride on top.
+            _eqAppliedMatchesGlobal = false;
             _audioPlayer?.SetAdvancedEqualizer(true,
                 ParametricEqMath.MapToGraphicBands(user.Bands),
                 ParametricEqMath.ApplyUserPreamp(ParametricEqMath.VlcEqUnityPreampDb, user.PreampDb));
@@ -5112,7 +5120,7 @@ public partial class SettingsViewModel : ViewModelBase
 
         // Hidden (deleted) built-ins still resolve: hiding only tidies the dropdown, it must
         // not silently break a track tagged with that preset.
-        var index = Array.IndexOf(EqPresetNames, presetName);
+        var index = Array.IndexOf(EqPresetNames, normalized);
         // index 0 = "Custom", 1 = "Flat" = VLC preset 0
         if (index <= 0 || !TryGetVlcPresetCurve(index - 1, out var bands, out var preamp))
         {
@@ -5120,6 +5128,7 @@ public partial class SettingsViewModel : ViewModelBase
             return;
         }
 
+        _eqAppliedMatchesGlobal = false;
         _audioPlayer?.SetAdvancedEqualizer(true, bands, ParametricEqMath.ApplyUserPreamp(preamp, EqPreampDb));
     }
 

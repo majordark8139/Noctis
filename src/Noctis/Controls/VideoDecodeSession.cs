@@ -133,7 +133,7 @@ internal sealed class VideoDecodeSession
                 var length = Player.Length;
                 if (length > 0) Volatile.Write(ref _lengthMs, length);
 
-                var decision = VideoBackdrop.EvaluateSync(
+                var rawDecision = VideoBackdrop.EvaluateSync(
                     Player.State == VLCState.Ended,
                     Player.Time,
                     reqTarget,
@@ -142,6 +142,10 @@ internal sealed class VideoDecodeSession
                     reqLoop,
                     reqSmooth,
                     _paused);
+                var nowTick = Environment.TickCount64;
+                var msSinceSeek = _lastSeekTickMs == 0 ? long.MaxValue : nowTick - _lastSeekTickMs;
+                var decision = VideoBackdrop.ResolveLoopSyncedDecision(
+                    rawDecision, Player.Time, LengthMs, reqForce, reqLoop, msSinceSeek, _lastSeekTargetMs);
 
                 if (reqSmooth)
                 {
@@ -153,9 +157,13 @@ internal sealed class VideoDecodeSession
                 switch (decision.Action)
                 {
                     case VideoBackdrop.SyncAction.Seek:
+                        _lastSeekTickMs = Environment.TickCount64;
+                        _lastSeekTargetMs = decision.TargetMs;
                         Player.Time = decision.TargetMs;
                         break;
                     case VideoBackdrop.SyncAction.Restart:
+                        _lastSeekTickMs = Environment.TickCount64;
+                        _lastSeekTargetMs = decision.TargetMs;
                         Player.Stop();
                         Player.Play();
                         Player.Time = decision.TargetMs;
@@ -175,6 +183,9 @@ internal sealed class VideoDecodeSession
                 ThreadPool.QueueUserWorkItem(_ => DrainSyncQueue());
         }
     }
+
+    private long _lastSeekTickMs;
+    private long _lastSeekTargetMs = -1;
 
     private IntPtr OnLock(IntPtr opaque, IntPtr planes)
     {
@@ -200,6 +211,10 @@ internal sealed class VideoDecodeSession
                 if (CompleteStandbyPark())
                 {
                     _onFirstStandbyFrame?.Invoke();
+                    SetPaused(true);
+                }
+                else if (_paused && Player.IsPlaying)
+                {
                     SetPaused(true);
                 }
             }

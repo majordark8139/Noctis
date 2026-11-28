@@ -4,11 +4,15 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Noctis.Controls;
+using Noctis.Converters;
 using Noctis.Helpers;
+using Noctis.Services;
 using Noctis.ViewModels;
 
 namespace Noctis.Views;
@@ -120,6 +124,7 @@ public partial class CoverFlowView : UserControl
         // Land the slide: no frame will come while we are off-screen.
         if (IsSliding) FinishSlide();
         if (IsMorphing) FinishLayoutMorph();
+        ClearBlurredBgCache();
     }
 
     private void BuildCarousel()
@@ -674,18 +679,128 @@ public partial class CoverFlowView : UserControl
 
     // ── Background ─────────────────────────────────────────────────────────────
 
-    /// <summary>Point the hidden copy at the new cover and swap opacities; the Opacity
-    /// transitions on both images do the crossfade.</summary>
+    private const int BlurredBgCacheCapacity = 8;
+    private readonly Dictionary<string, Bitmap> _blurredBgCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _blurredBgOrder = new();
+    private string? _blurredBgKeyA;
+    private string? _blurredBgKeyB;
+    private int _bgBlurGeneration;
+
+    /// <summary>Point the hidden copy at the new cover's pre-blurred bitmap (computed off the UI thread)
+    /// and swap opacities; the Opacity transitions on both images do the crossfade with zero live BlurEffect.</summary>
     private void CrossfadeBackground(string? path)
     {
-        var (show, hide) = _backgroundOnA ? (BackgroundArtB, BackgroundArtA) : (BackgroundArtA, BackgroundArtB);
-        if (string.Equals(show.SourcePath, path, StringComparison.Ordinal) && show.Opacity > 0) return;
-        if (string.Equals(hide.SourcePath, path, StringComparison.Ordinal) && hide.Opacity > 0) return;
+        var gen = ++_bgBlurGeneration;
+        if (string.IsNullOrEmpty(path))
+        {
+            BackgroundArtA.Opacity = 0;
+            BackgroundArtB.Opacity = 0;
+            return;
+        }
 
-        show.SourcePath = path;
-        show.Opacity = string.IsNullOrEmpty(path) ? 0 : BackgroundArtOpacity;
+        var isLight = ActualThemeVariant == ThemeVariant.Light;
+        var blurPercent = isLight ? 48 : 70;
+        var key = $"{blurPercent}|{path}";
+
+        var (show, hide) = _backgroundOnA ? (BackgroundArtB, BackgroundArtA) : (BackgroundArtA, BackgroundArtB);
+        var (showKey, hideKey) = _backgroundOnA ? (_blurredBgKeyB, _blurredBgKeyA) : (_blurredBgKeyA, _blurredBgKeyB);
+        if (string.Equals(showKey, key, StringComparison.Ordinal) && show.Opacity > 0) return;
+        if (string.Equals(hideKey, key, StringComparison.Ordinal) && hide.Opacity > 0) return;
+
+        if (_blurredBgCache.TryGetValue(key, out var cached))
+        {
+            ApplyCrossfadeBitmap(key, cached);
+            return;
+        }
+
+        Task.Run(() =>
+        {
+            Bitmap? src = ArtworkCache.TryGetAnyWidth(path, 256, out _, exact: false);
+            if (src != null) ArtworkCache.Acquire(src);
+            else src = ArtworkCache.LoadAndCache(path, 256, exact: false, acquire: true);
+            if (src == null) return;
+
+            Bitmap blurred;
+            try
+            {
+                blurred = PreBlurredArtworkConverter.BlurredCopy(src, blurPercent);
+            }
+            finally
+            {
+                ArtworkCache.Release(src);
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (gen != _bgBlurGeneration || TopLevel.GetTopLevel(this) is null)
+                {
+                    blurred.Dispose();
+                    return;
+                }
+                CacheBlurredBg(key, blurred);
+                ApplyCrossfadeBitmap(key, blurred);
+            });
+        });
+    }
+
+    private void ApplyCrossfadeBitmap(string key, Bitmap bitmap)
+    {
+        var (show, hide) = _backgroundOnA ? (BackgroundArtB, BackgroundArtA) : (BackgroundArtA, BackgroundArtB);
+        show.Source = bitmap;
+        if (_backgroundOnA) _blurredBgKeyB = key;
+        else _blurredBgKeyA = key;
+        show.Opacity = BackgroundArtOpacity;
         hide.Opacity = 0;
         _backgroundOnA = !_backgroundOnA;
+    }
+
+    private void CacheBlurredBg(string key, Bitmap bitmap)
+    {
+        if (_blurredBgCache.TryGetValue(key, out var existing))
+        {
+            if (ReferenceEquals(existing, bitmap)) return;
+            _blurredBgCache[key] = bitmap;
+            DisposeIfUnused(existing);
+            return;
+        }
+
+        _blurredBgCache[key] = bitmap;
+        _blurredBgOrder.Add(key);
+        for (var i = 0; i < _blurredBgOrder.Count && _blurredBgOrder.Count > BlurredBgCacheCapacity;)
+        {
+            var candidate = _blurredBgOrder[i];
+            if (string.Equals(candidate, _blurredBgKeyA, StringComparison.Ordinal) ||
+                string.Equals(candidate, _blurredBgKeyB, StringComparison.Ordinal))
+            {
+                i++;
+                continue;
+            }
+            _blurredBgOrder.RemoveAt(i);
+            if (_blurredBgCache.Remove(candidate, out var evicted))
+                DisposeIfUnused(evicted);
+        }
+    }
+
+    private void DisposeIfUnused(Bitmap bitmap)
+    {
+        if (ReferenceEquals(BackgroundArtA.Source, bitmap) || ReferenceEquals(BackgroundArtB.Source, bitmap))
+            return;
+        Dispatcher.UIThread.Post(bitmap.Dispose, DispatcherPriority.Background);
+    }
+
+    private void ClearBlurredBgCache()
+    {
+        _bgBlurGeneration++;
+        BackgroundArtA.Source = null;
+        BackgroundArtB.Source = null;
+        BackgroundArtA.Opacity = 0;
+        BackgroundArtB.Opacity = 0;
+        _blurredBgKeyA = null;
+        _blurredBgKeyB = null;
+        foreach (var bmp in _blurredBgCache.Values)
+            Dispatcher.UIThread.Post(bmp.Dispose, DispatcherPriority.Background);
+        _blurredBgCache.Clear();
+        _blurredBgOrder.Clear();
     }
 
     // ── Cascade layout (unchanged) ─────────────────────────────────────────────
@@ -784,11 +899,8 @@ public partial class CoverFlowView : UserControl
     private void ApplyThemeBlur()
     {
         var isLight = ActualThemeVariant == ThemeVariant.Light;
-
-        foreach (var art in new[] { BackgroundArtA, BackgroundArtB })
-            if (art.Effect is BlurEffect blur)
-                blur.Radius = isLight ? 32 : 48;
-
         BackgroundOverlay.Opacity = isLight ? 0.30 : 0.45;
+        if (_vm?.CenterArtworkPath is { Length: > 0 } path)
+            CrossfadeBackground(path);
     }
 }

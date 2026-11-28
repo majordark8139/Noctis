@@ -111,6 +111,63 @@ public class BetaFeaturesTests : IDisposable
         Assert.Equal(2_200_000, warmer.BytesRead);
     }
 
+    [Fact]
+    public void ResolveLoopSyncedDecision_SuppressesKeyframeSeekStormsWhileAllowingExplicitSeeks()
+    {
+        var rawSeek = new VideoBackdrop.SyncDecision(VideoBackdrop.SyncAction.Seek, 15000, 1.0);
+
+        // Inside post-seek cooldown: suppress unforced seek so H.264 decoder can emit clean I+P frames.
+        var cooled = VideoBackdrop.ResolveLoopSyncedDecision(
+            rawSeek, timeMs: 13500, lengthMs: 20000, force: false, loopWithTrack: true, msSinceLastSeek: 500, lastSeekTargetMs: 15000);
+        Assert.Equal(VideoBackdrop.SyncAction.None, cooled.Action);
+        Assert.Equal(1.0, cooled.RateMultiplier, precision: 3);
+
+        // Outside cooldown, typical GOP keyframe offset (<= 2200ms): smoothly nudge rate instead of hard-seeking.
+        var nudged = VideoBackdrop.ResolveLoopSyncedDecision(
+            rawSeek, timeMs: 13800, lengthMs: 20000, force: false, loopWithTrack: true, msSinceLastSeek: 3000, lastSeekTargetMs: 10000);
+        Assert.Equal(VideoBackdrop.SyncAction.None, nudged.Action);
+        Assert.Equal(1.03, nudged.RateMultiplier, precision: 3);
+
+        // Explicit seek / track reset (force: true) always executes immediately.
+        var forced = VideoBackdrop.ResolveLoopSyncedDecision(
+            rawSeek, timeMs: 13800, lengthMs: 20000, force: true, loopWithTrack: true, msSinceLastSeek: 100, lastSeekTargetMs: 15000);
+        Assert.Equal(VideoBackdrop.SyncAction.Seek, forced.Action);
+        Assert.Equal(15000, forced.TargetMs);
+
+        // Large genuine divergence outside cooldown still re-syncs cleanly.
+        var bigDrift = VideoBackdrop.ResolveLoopSyncedDecision(
+            rawSeek, timeMs: 5000, lengthMs: 20000, force: false, loopWithTrack: true, msSinceLastSeek: 6000, lastSeekTargetMs: 5000);
+        Assert.Equal(VideoBackdrop.SyncAction.Seek, bigDrift.Action);
+    }
+
+    [Fact]
+    public void SeekBackgroundVideoWithSong_HoldsWhileStoppedOrPaused_AndBumpsSeekEpoch()
+    {
+        var trackPath = Path.Combine(_root, "track.mp3");
+        File.WriteAllBytes(trackPath, new byte[64]);
+        var audio = new FakeAudioPlayer();
+        var lib = new FakeLibraryService();
+        var track = new Track { Title = "Hong Kong", Artist = "The Weeknd", FilePath = trackPath, Duration = TimeSpan.FromMinutes(3) };
+        lib.Tracks.Add(track);
+        var player = new PlayerViewModel(audio, lib, new TestPersistenceService(), new FakeAnimatedCoverService());
+
+        Assert.False(player.LyricsBackgroundHoldsWhilePaused);
+
+        player.BetaSeekBackgroundVideoWithSong = true;
+        // Stopped at 00:00 while Seek Sync is active: hold paused at 00:00 rather than free-playing.
+        Assert.True(player.LyricsBackgroundHoldsWhilePaused);
+
+        player.ReplaceQueueAndPlay(new[] { track }, 0);
+        Assert.False(player.LyricsBackgroundHoldsWhilePaused);
+
+        player.PlayPauseCommand.Execute(null); // Pause
+        Assert.True(player.LyricsBackgroundHoldsWhilePaused);
+
+        var epochBefore = player.VideoSeekEpoch;
+        player.SeekTo(TimeSpan.FromSeconds(45));
+        Assert.True(player.VideoSeekEpoch > epochBefore);
+    }
+
     private sealed class NoOpPlayHistory : IPlayHistoryService
     {
         public IReadOnlyList<PlayHistoryEvent> Events => Array.Empty<PlayHistoryEvent>();

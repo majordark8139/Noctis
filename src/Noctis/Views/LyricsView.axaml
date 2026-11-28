@@ -452,6 +452,7 @@
                                     Rate="{Binding Player.PlaybackRate}"
                                     SyncLoopWithTrack="{Binding Player.BetaSeekBackgroundVideoWithSong}"
                                     TrackEpoch="{Binding Player.VideoTrackEpoch}"
+                                    SeekEpoch="{Binding Player.VideoSeekEpoch}"
                                     IsPaused="{Binding Player.LyricsBackgroundHoldsWhilePaused}"
                                     IsActive="{Binding $self.IsVisible}" />
             <Rectangle Fill="#8C000000"/>

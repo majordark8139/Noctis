@@ -151,6 +151,66 @@ public sealed class VideoBackdrop : Control, IVideoFeedConsumer
         set => SetValue(TrackEpochProperty, value);
     }
 
+    /// <summary>Bumped on explicit timeline seeks so loop-synced background videos follow user scrubs
+    /// cleanly without firing periodic seek storms on every position tick.</summary>
+    public static readonly StyledProperty<int> SeekEpochProperty =
+        AvaloniaProperty.Register<VideoBackdrop, int>(nameof(SeekEpoch));
+    public int SeekEpoch
+    {
+        get => GetValue(SeekEpochProperty);
+        set => SetValue(SeekEpochProperty, value);
+    }
+
+    /// <summary>Minimum interval (ms) between automatic unforced seeks on looping background videos.</summary>
+    internal const long PeriodicLoopSeekCooldownMs = 2500;
+
+    /// <summary>Drift threshold (ms) before an unforced position tick triggers a hard seek on a looping
+    /// background video (keyframe snaps under this smoothly catch up without corrupting P-frames).</summary>
+    internal const long PeriodicLoopSeekDriftMs = 2200;
+
+    /// <summary>
+    /// Filters periodic seek decisions when <paramref name="loopWithTrack"/> is enabled so H.264/HEVC
+    /// keyframe landing offsets never trigger continuous seek loops / smeared P-frame macroblocking.
+    /// Explicit track switches, user scrubs (<paramref name="force"/>), and <see cref="SyncAction.Restart"/>
+    /// always execute immediately.
+    /// </summary>
+    internal static SyncDecision ResolveLoopSyncedDecision(
+        SyncDecision decision,
+        long timeMs,
+        long lengthMs,
+        bool force,
+        bool loopWithTrack,
+        long msSinceLastSeek,
+        long lastSeekTargetMs)
+    {
+        if (!loopWithTrack || force || decision.Action != SyncAction.Seek)
+            return decision;
+
+        // Immediately after a seek, VLC lands on the nearest keyframe and needs time to emit clean frames.
+        if (msSinceLastSeek >= 0 && msSinceLastSeek < PeriodicLoopSeekCooldownMs)
+            return new SyncDecision(SyncAction.None, decision.TargetMs, 1.0);
+
+        if (timeMs >= 0)
+        {
+            var signedDiff = decision.TargetMs - timeMs;
+            if (lengthMs > 0)
+            {
+                if (signedDiff > lengthMs / 2) signedDiff -= lengthMs;
+                else if (signedDiff < -lengthMs / 2) signedDiff += lengthMs;
+            }
+            var absDiff = Math.Abs(signedDiff);
+            if (absDiff <= PeriodicLoopSeekDriftMs)
+            {
+                var nudge = absDiff > 80 ? (signedDiff > 0 ? 1.03 : 0.97) : 1.0;
+                return new SyncDecision(SyncAction.None, decision.TargetMs, nudge);
+            }
+            if (lastSeekTargetMs >= 0 && Math.Abs(decision.TargetMs - lastSeekTargetMs) <= 600 && msSinceLastSeek < 5000)
+                return new SyncDecision(SyncAction.None, decision.TargetMs, 1.0);
+        }
+
+        return decision;
+    }
+
     /// <summary>What a sync request does to the clip.</summary>
     internal enum SyncAction { None, Seek, Restart }
 
@@ -312,7 +372,7 @@ public sealed class VideoBackdrop : Control, IVideoFeedConsumer
             _session?.SetPaused(paused);
             _feed?.UpdatePaused(paused);
         }
-        else if (change.Property == TrackEpochProperty)
+        else if (change.Property == TrackEpochProperty || change.Property == SeekEpochProperty)
         {
             if (SyncLoopWithTrack && SyncPosition is { } pos)
                 SyncActiveTarget((long)pos.TotalMilliseconds, force: true);
