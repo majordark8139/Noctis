@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using Avalonia.Media;
 using Avalonia.Media.Fonts;
+using Avalonia.Platform;
 
 namespace Noctis.Helpers;
 
@@ -53,7 +54,7 @@ public sealed class PlatformFallbackFonts : FontCollectionBase
     };
 
     private readonly Func<FontManager> _fontManager;
-    private readonly ConcurrentDictionary<(string, FontStyle, FontWeight, FontStretch), GlyphTypeface?> _faces = new();
+    private readonly ConcurrentDictionary<(string, FontStyle, FontWeight, FontStretch), IGlyphTypeface?> _faces = new();
 
     public PlatformFallbackFonts() : this(() => FontManager.Current) { }
 
@@ -61,6 +62,10 @@ public sealed class PlatformFallbackFonts : FontCollectionBase
     public PlatformFallbackFonts(Func<FontManager> fontManager) => _fontManager = fontManager;
 
     public override Uri Key => CollectionKey;
+    public override int Count => 0;
+    public override FontFamily this[int index] => throw new ArgumentOutOfRangeException(nameof(index));
+    public override IEnumerator<FontFamily> GetEnumerator() { yield break; }
+    public override void Initialize(IFontManagerImpl fontManager) { }
 
     /// <summary>One <see cref="FontFallback"/> per script, for <see cref="FontManagerOptions.FontFallbacks"/>.</summary>
     public static IEnumerable<FontFallback> Fallbacks()
@@ -74,13 +79,13 @@ public sealed class PlatformFallbackFonts : FontCollectionBase
     }
 
     public override bool TryGetGlyphTypeface(string familyName, FontStyle style, FontWeight weight, FontStretch stretch,
-        [NotNullWhen(true)] out GlyphTypeface? glyphTypeface)
+        [NotNullWhen(true)] out IGlyphTypeface? glyphTypeface)
     {
         glyphTypeface = _faces.GetOrAdd((familyName, style, weight, stretch), k => Resolve(k.Item1, k.Item2, k.Item3, k.Item4));
         return glyphTypeface != null;
     }
 
-    private GlyphTypeface? Resolve(string familyName, FontStyle style, FontWeight weight, FontStretch stretch)
+    private IGlyphTypeface? Resolve(string familyName, FontStyle style, FontWeight weight, FontStretch stretch)
     {
         var sample = -1;
         foreach (var script in Scripts)
@@ -98,7 +103,7 @@ public sealed class PlatformFallbackFonts : FontCollectionBase
             // By name where the platform can; else the face the match itself left in the cache.
             if ((system.TryGetGlyphTypeface(name, style, w, stretch, out var face)
                  || system.TryGetNearestMatch(name, style, w, stretch, out face))
-                && face.CharacterToGlyphMap.TryGetGlyph(sample, out _))
+                && face.TryGetGlyph((uint)sample, out _))
                 return face;
         }
         return null;

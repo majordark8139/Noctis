@@ -98,12 +98,12 @@ public static class CenteredCaret
         return null;
     }
 
-    private static readonly Dictionary<(GlyphTypeface Face, ushort Glyph, double Size), (double Left, double Right)?> InkCache = new();
+    private static readonly Dictionary<(IGlyphTypeface Face, ushort Glyph, double Size), (double Left, double Right)?> InkCache = new();
 
     /// <summary>A glyph's ink extent from its pen origin: the bounds of its outline (a
     /// one-glyph GlyphRun's geometry). GlyphMetrics.Width came back as the advance, and
     /// GlyphRun.InkBounds is whole-pixel and starts at the pen origin.</summary>
-    private static (double Left, double Right)? GlyphInk(GlyphTypeface face, ushort glyph, double size)
+    private static (double Left, double Right)? GlyphInk(IGlyphTypeface face, ushort glyph, double size)
     {
         if (InkCache.TryGetValue((face, glyph, size), out var known)) return known;
         (double, double)? span = null;
