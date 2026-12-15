@@ -56,7 +56,9 @@ public static class SubmissionCheck
         }
 
         r.ZipSize = new FileInfo(zipPath).Length;
-        using (var fs = File.OpenRead(zipPath)) r.ComputedSha256 = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        using (var fs = File.OpenRead(zipPath))
+        using (var sha = SHA256.Create())
+            r.ComputedSha256 = Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
         var declared = form[SubmissionForm.Sha256].Trim().ToLowerInvariant();
         if (declared == r.ComputedSha256) r.Add(CheckLevel.Pass, $"SHA-256 matches the downloaded zip ({r.ZipSize} bytes).");
         else r.Add(CheckLevel.Problem, $"SHA-256 doesn't match: the downloaded zip is {Code(r.ComputedSha256)}, the form says {Code(declared)}.");
@@ -224,7 +226,7 @@ public static class SubmissionCheck
             r.Add(CheckLevel.Note, $"Minimum Noctis version: the form says {Code(formMin)}, plugin.json {Code(m.MinAppVersion)}; the list uses plugin.json's.");
 
         var formPlatforms = form.PlatformValues;
-        if (m.Platforms.Count > 0 && formPlatforms.Count > 0 && !formPlatforms.Order().SequenceEqual(m.Platforms.Order()))
+        if (m.Platforms.Count > 0 && formPlatforms.Count > 0 && !formPlatforms.OrderBy(p => p).SequenceEqual(m.Platforms.OrderBy(p => p)))
             r.Add(CheckLevel.Note, $"Platforms: the form says {Code(string.Join(", ", formPlatforms))}, plugin.json {Code(string.Join(", ", m.Platforms))}; the list uses plugin.json's.");
 
         if (m.IsDotnet)

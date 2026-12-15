@@ -48,7 +48,7 @@ public static class SubmissionReport
             sb.Append("| Assembly | Uses |\n|---|---|\n");
             foreach (var a in scan.Assemblies)
                 sb.Append("| ").Append(SubmissionCheck.Code(a.Path)).Append(" | ")
-                  .Append(a.Uses.Count == 0 ? "nothing notable" : string.Join(", ", a.Uses.Order().Select(Describe)))
+                  .Append(a.Uses.Count == 0 ? "nothing notable" : string.Join(", ", a.Uses.OrderBy(u => u).Select(Describe)))
                   .Append(" |\n");
             sb.Append('\n');
         }

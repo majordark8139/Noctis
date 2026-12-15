@@ -41,7 +41,7 @@ public sealed record PackageScan(
     IReadOnlyList<string> Skipped,
     IReadOnlyList<AssemblyScan> Assemblies)
 {
-    public IEnumerable<ApiUse> AllUses => Assemblies.SelectMany(a => a.Uses).Distinct().Order();
+    public IEnumerable<ApiUse> AllUses => Assemblies.SelectMany(a => a.Uses).Distinct().OrderBy(u => u);
     public IEnumerable<string> UsersOf(ApiUse use) => Assemblies.Where(a => a.Uses.Contains(use)).Select(a => a.Path);
 }
 
