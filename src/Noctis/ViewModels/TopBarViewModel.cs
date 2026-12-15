@@ -24,11 +24,7 @@ public partial class TopBarViewModel : ViewModelBase
     [NotifyPropertyChangedFor(nameof(PageTitleDisplay))]
     [NotifyPropertyChangedFor(nameof(CurrentTabTitle))]
     [NotifyPropertyChangedFor(nameof(IsSearchActionAvailable))]
-    [NotifyPropertyChangedFor(nameof(IsBetaPage))]
     private string _currentTabName = "Library";
-
-    /// <summary>Sections still in beta carry a "Beta" pill next to the header title (Lyrics Studio, 09-23).</summary>
-    public bool IsBetaPage => CurrentTabName == "Lyrics Studio";
 
     /// <summary>Localized display name of the current section.</summary>
     public string CurrentTabTitle => Loc.T(TabTitleKey(CurrentTabName));
@@ -40,6 +36,7 @@ public partial class TopBarViewModel : ViewModelBase
         "Home" => "Nav.Home", "Songs" => "Nav.Songs", "Albums" => "Nav.Albums", "Artists" => "Nav.Artists",
         "Folders" => "Nav.Folders", "Genres" => "Nav.Genres", "Playlists" => "Nav.Playlists", "Favorites" => "Nav.Favorites",
         "Visualizer" => "Nav.Visualizer", "Lyrics Studio" => "Nav.LyricsStudio", "Settings" => "Nav.Settings", "Server" => "Nav.Server", "Audio CD" => "Nav.AudioCd",
+        "Inbox" => "Nav.Inbox", "Wishlist" => "Nav.Wishlist",
         "Statistics" => "Tab.Statistics", "Queue" => "Tab.Queue", "Lyrics" => "Tab.Lyrics",
         "Playlist" => "Tab.Playlist", "Library" => "Tab.Library",
         _ => tabName,
@@ -62,6 +59,10 @@ public partial class TopBarViewModel : ViewModelBase
         OnPropertyChanged(nameof(QualityFilterDisplay));
         OnPropertyChanged(nameof(LyricsSearchTip));
         OnPropertyChanged(nameof(ArtistSmallFilterDetail));
+        // 12-01: the "Layout: …" tooltips of the Albums, Artists and Cover Flow layout buttons.
+        OnPropertyChanged(nameof(AlbumLayoutLabel));
+        OnPropertyChanged(nameof(ArtistLayoutLabel));
+        OnPropertyChanged(nameof(CoverFlowLayoutLabel));
     }
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSearchActionAvailable))]
@@ -223,7 +224,15 @@ public partial class TopBarViewModel : ViewModelBase
     // Cover Flow layout picker (Carousel / Cascade / Collage), shown as a labelled
     // dropdown segment on the view-mode pill while Cover Flow is active.
     [ObservableProperty] private ICommand? _setCoverFlowLayoutCommand;
-    [ObservableProperty] private string _coverFlowLayoutLabel = "Carousel";
+    /// <summary>The Cover Flow layout's setting name ("Carousel" / "Cascade" / "Collage"), for the
+    /// layout menu's checkmarks (Discord 12-01: the only layout menu without one).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CoverFlowLayoutLabel))]
+    private string _coverFlowLayoutName = "Carousel";
+    /// <summary>The layout's name as shown ("Classic" for Carousel), like
+    /// <see cref="CoverFlowViewModel.LayoutLabel"/>; read in the current language, so a language
+    /// switch re-reads it (<see cref="RefreshLocalizedTitles"/>).</summary>
+    public string CoverFlowLayoutLabel => Loc.T("Main." + CoverFlowLayoutName);
 
     // Artists grid sort (Name / Songs / Albums + direction), mirrored here for top-bar
     // placement — same pattern as the Albums sort chip.
@@ -237,7 +246,12 @@ public partial class TopBarViewModel : ViewModelBase
     [ObservableProperty] private ICommand? _artistSortCommand;
     /// <summary>Artists page grid ↔ list icon (rides <see cref="ArtistSortVisible"/>).</summary>
     [ObservableProperty] private ICommand? _toggleArtistViewCommand;
-    [ObservableProperty] private bool _isArtistListView;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ArtistLayoutLabel))]
+    private bool _isArtistListView;
+    /// <summary>The Artists View button's tooltip, "Layout: Grid" / "Layout: List", worded like
+    /// the Albums and Cover Flow layout buttons (Discord 12-01).</summary>
+    public string ArtistLayoutLabel => Loc.T(IsArtistListView ? "Main.ViewList" : "Main.AlbumGrid");
     [ObservableProperty] private string _artistSortLabel = "Name";
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ArtistSortDescending))]
@@ -497,7 +511,7 @@ public partial class TopBarViewModel : ViewModelBase
 
     public void ShowViewModeToggle(ICommand setLibraryMode, ICommand setCoverFlowMode, bool isCoverFlowMode,
         ICommand? toggleCollageMode = null, bool isCollageMode = false,
-        ICommand? setLayoutCommand = null, string? layoutLabel = null)
+        ICommand? setLayoutCommand = null, string? layoutName = null)
     {
         SetLibraryModeCommand = setLibraryMode;
         SetCoverFlowModeCommand = setCoverFlowMode;
@@ -505,7 +519,7 @@ public partial class TopBarViewModel : ViewModelBase
         ToggleCollageModeCommand = toggleCollageMode;
         IsCollageMode = isCollageMode;
         SetCoverFlowLayoutCommand = setLayoutCommand;
-        if (layoutLabel != null) CoverFlowLayoutLabel = layoutLabel;
+        if (layoutName != null) CoverFlowLayoutName = layoutName;
         HasViewModeToggle = true;
     }
 
@@ -564,7 +578,12 @@ public partial class TopBarViewModel : ViewModelBase
     [ObservableProperty] private ICommand? _albumCarouselStyleCommand;
     /// <summary>Flips the Albums page between grid and carousel (GitHub #164 top-right icon).</summary>
     [ObservableProperty] private ICommand? _albumViewToggleCommand;
-    [ObservableProperty] private bool _isAlbumCarouselView;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(AlbumLayoutLabel))]
+    private bool _isAlbumCarouselView;
+    /// <summary>The Albums View button's tooltip, "Layout: Grid" / "Layout: Carousel", worded like
+    /// the Artists and Cover Flow layout buttons (Discord 12-01).</summary>
+    public string AlbumLayoutLabel => Loc.T(IsAlbumCarouselView ? "Main.AlbumCarousel" : "Main.AlbumGrid");
     /// <summary>GitHub #213: the View menu's Masonry check and its toggle.</summary>
     [ObservableProperty] private bool _isAlbumMasonry;
     [ObservableProperty] private ICommand? _albumMasonryCommand;
@@ -632,7 +651,7 @@ public partial class TopBarViewModel : ViewModelBase
     // ── Corner icon "not at default" dots ──
     //
     // The top-right corner shows filter / sort as round icon buttons (no label, no
-    // value at rest); a small accent dot on the icon says the control is away from its
+    // value at rest); the icon in the accent colour says the control is away from its
     // default, so a filtered or re-sorted grid never looks like the plain one. The
     // labels compared here are the raw keys the grid view-models report, not localized
     // text (LibraryAlbumsViewModel.ReleaseTypeFilterLabel etc. are English constants).
@@ -644,7 +663,7 @@ public partial class TopBarViewModel : ViewModelBase
     public bool IsSongsFilterActive => PageShowOnlyFavorites || (HasSongsFilters && SongsQualityFilter != "All");
     /// <summary>
     /// Songs default order is "Date Added", newest first (LibrarySongsViewModel); empty = not
-    /// reported yet. Oldest first counts as changed too, so the dot always means "Reset to
+    /// reported yet. Oldest first counts as changed too, so the accent icon always means "Reset to
     /// Date Added" in the Sort menu has something to do (GitHub #156).
     /// </summary>
     public bool IsSongsSortActive => PageSortColumn switch

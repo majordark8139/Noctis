@@ -26,18 +26,18 @@ public partial class AlbumPage : UserControl
     /// <summary>The full-bleed cover's chrome: status bar strip, fades, scrim, status bar icons.</summary>
     private readonly HeroChrome _chrome;
 
-    /// <summary>Whether the description is long enough to fold at the current width.</summary>
-    private bool _descriptionOverflows;
+    /// <summary>The description's fold (shared with the artist page's biography).</summary>
+    private readonly DescriptionFold _description;
 
     public AlbumPage()
     {
         InitializeComponent();
-        _chrome = new HeroChrome(this, Hero, HeroFade, TopFade, TopScrim, TopBar, PageBody, "Album", UpdateScrollChrome, SetDescriptionMoreFade);
+        _description = new DescriptionFold(DescriptionText, DescriptionClip, DescriptionFolded, DescriptionFoldedHead,
+            DescriptionFoldedTail, DescriptionMore, DescriptionLines);
+        _chrome = new HeroChrome(this, Hero, HeroFade, TopFade, TopScrim, TopBar, PageBody, "Album", UpdateScrollChrome, _description.SetMoreFade, SelectBar);
         AlbumScroll.SizeChanged += (_, _) => LayoutHero();
         AlbumScroll.ScrollChanged += (_, _) => UpdateScrollChrome();
         AlbumTitle.SizeChanged += (_, _) => UpdateScrollChrome();
-        DescriptionText.SizeChanged += (_, _) => MeasureDescription();
-        DescriptionFoldedTail.TextTrimming = UnmarkedTrimming.Instance;
         DataContextChanged += (_, _) => Attach();
         _chrome.ApplyTint();
     }
@@ -59,13 +59,124 @@ public partial class AlbumPage : UserControl
         Detach();
         if (DataContext is not AlbumPageViewModel vm || VisualRoot == null) return;
         _chrome.Attach(vm.Shell, vm.Tint);
-        MeasureDescription();
+        _description.Measure();
+        _motionVm = vm;
+        vm.PropertyChanged += OnMotionInputChanged;
+        vm.Shell.PropertyChanged += OnMotionInputChanged;
+        if (TopLevel.GetTopLevel(this) is { } top)
+        {
+            _pressWatch = top;
+            top.AddHandler(PointerPressedEvent, OnAnyPress, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
+            top.AddHandler(PointerReleasedEvent, OnAnyRelease, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
+        }
+        vm.RefreshMotion();
+        UpdateMotion();
     }
 
     private void Detach()
     {
         _chrome.Detach();
+        if (_motionVm is { } vm)
+        {
+            vm.PropertyChanged -= OnMotionInputChanged;
+            vm.Shell.PropertyChanged -= OnMotionInputChanged;
+        }
+        _motionVm = null;
+        if (_pressWatch is { } top)
+        {
+            top.RemoveHandler(PointerPressedEvent, OnAnyPress);
+            top.RemoveHandler(PointerReleasedEvent, OnAnyRelease);
+        }
+        _pressWatch = null;
+        _held = false;
+        UpdateMotion();
     }
+
+    // ── The animated cover (MotionCover) ──
+
+    private AlbumPageViewModel? _motionVm;
+    private TopLevel? _pressWatch;
+    private bool _held;
+    private Noctis.Mobile.Services.IBatterySaver? _saver;
+
+    private void OnMotionInputChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AlbumPageViewModel.MotionPath) or nameof(ShellViewModel.CurrentPage)
+            or nameof(ShellViewModel.IsSuspended) or nameof(ShellViewModel.IsNowPlayingOpen) or nameof(ShellViewModel.IsLyricsOpen)
+            or nameof(ShellViewModel.IsQueueOpen) or nameof(ShellViewModel.IsMenuOpen) or nameof(ShellViewModel.IsSheetOpen)
+            or nameof(ShellViewModel.IsPromptOpen) or nameof(ShellViewModel.IsAlbumNoteOpen) or nameof(ShellViewModel.AnimatedCovers))
+            UpdateMotion();
+    }
+
+    /// <summary>A finger down on the cover or anywhere off the page (the mini player's drag up, a
+    /// sheet): the native video does not follow what moves over or under it, so it steps aside
+    /// until the finger lifts. Taps on the title, the buttons and the songs leave it playing.</summary>
+    private void OnAnyPress(object? sender, Avalonia.Input.PointerPressedEventArgs e)
+    {
+        var onPage = new Rect(Bounds.Size).Contains(e.GetPosition(this));
+        var onCover = new Rect(Hero.Bounds.Size).Contains(e.GetPosition(Hero));
+        if (onPage && !onCover) return;
+        _held = true;
+        UpdateMotion();
+    }
+
+    private void OnAnyRelease(object? sender, Avalonia.Input.PointerReleasedEventArgs e)
+    {
+        if (!_held) return;
+        _held = false;
+        UpdateMotion();
+    }
+
+    /// <summary>The video's box: the cover below the floating buttons, down to halfway through the
+    /// cover's fade (the title sits on the rest), its bottom edge fading out over that half.</summary>
+    private void PlaceMotion()
+    {
+        // NaN until the hero is first laid out (LayoutHero sets the fade's height).
+        var bottom = double.IsNaN(HeroFade.Height) ? 0 : Math.Round(HeroFade.Height / 2);
+        var margin = new Thickness(0, Math.Round(_chrome.BarBottom), 0, bottom);
+        if (MotionCover.Margin != margin) MotionCover.Margin = margin;
+        if (bottom > 0 && MotionCover.FadeBottom != bottom) MotionCover.FadeBottom = bottom;
+    }
+
+    /// <summary>Feeds the animated cover: the album's loop, and whether it may move now.</summary>
+    private void UpdateMotion()
+    {
+        var vm = _motionVm;
+        WatchBatterySaver(vm?.Shell);
+        MotionCover.Source = vm?.MotionPath;
+        MotionCover.IsSeen = IsMotionSeen(vm, AlbumScroll.Offset.Y, _held);
+        if (MotionCover.Source != null && vm?.Shell.BatterySaver?.IsOn == true)
+            Noctis.Services.DebugLog.WriteOnce("AnimatedCover", "AnimatedCover.BatterySaver", "Battery Saver is on: the animated cover stays still");
+    }
+
+    /// <summary>Battery Saver turned on or off stops or starts the loop at once; listened to only
+    /// while the page is in the tree (on Android, listening keeps a broadcast receiver).</summary>
+    private void WatchBatterySaver(ShellViewModel? shell)
+    {
+        var saver = shell?.BatterySaver;
+        if (ReferenceEquals(saver, _saver)) return;
+        if (_saver != null) _saver.Changed -= OnBatterySaverChanged;
+        _saver = saver;
+        if (_saver != null) _saver.Changed += OnBatterySaverChanged;
+    }
+
+    private void OnBatterySaverChanged(object? sender, EventArgs e) => UpdateMotion();
+
+    /// <summary>
+    /// Whether the album page's cover may move (internal for tests): the page on top (not covered
+    /// by a page sliding over it, nor left), scrolled to the top (the native video does not follow
+    /// a scroll), nothing over it (Now Playing, lyrics, queue, a menu, a sheet, a question, a
+    /// note), the app in front, no Battery Saver, Animated Covers on, no finger on it. Off screen
+    /// it never decodes.
+    /// </summary>
+    internal static bool IsMotionSeen(AlbumPageViewModel? vm, double scrollOffset, bool held) =>
+        vm is { IsOnTop: true }
+        && vm.Shell is { IsNowPlayingOpen: false, IsLyricsOpen: false, IsQueueOpen: false, IsMenuOpen: false, IsSheetOpen: false,
+            IsPromptOpen: false, IsAlbumNoteOpen: false, IsSuspended: false }
+        && vm.Shell.AnimatedCovers != AnimatedCoversSetting.Off
+        && vm.Shell.BatterySaver?.IsOn != true
+        && scrollOffset <= 0.5
+        && !held;
 
     private void LayoutHero()
     {
@@ -75,6 +186,7 @@ public partial class AlbumPage : UserControl
         Hero.Height = height;
         HeroFade.Height = Math.Round(height * HeroFadeShare);
         _chrome.ApplyFades();   // the fade and the body's ramp follow the hero's size
+        PlaceMotion();
         UpdateScrollChrome();
     }
 
@@ -88,6 +200,8 @@ public partial class AlbumPage : UserControl
         _chrome.ApplyScrim(chrome.Scrim, AlbumScroll.Offset.Y + _chrome.BarBottom - Hero.Height);
         AlbumTitle.Opacity = chrome.BigTitle;
         SmallTitle.Opacity = chrome.SmallTitle;
+        PlaceMotion();     // the status bar's height may arrive late
+        UpdateMotion();    // still while scrolled: the native video does not follow the page
     }
 
     /// <summary>See <see cref="HeroChrome.ScrollChrome"/>.</summary>
@@ -96,66 +210,6 @@ public partial class AlbumPage : UserControl
 
     /// <summary>See <see cref="HeroChrome.TopFadeBrush"/>.</summary>
     internal static LinearGradientBrush TopFadeBrush(Color color, double alpha) => HeroChrome.TopFadeBrush(color, alpha);
-
-    /// <summary>MORE sits on the page colour, fading in over the text it covers.</summary>
-    private void SetDescriptionMoreFade(Color? into)
-    {
-        DescriptionMore.Background = into is { } m
-            ? new LinearGradientBrush
-            {
-                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
-                EndPoint = new RelativePoint(1, 0, RelativeUnit.Relative),
-                GradientStops =
-                {
-                    new GradientStop(Color.FromArgb(0, m.R, m.G, m.B), 0),
-                    new GradientStop(Color.FromArgb(255, m.R, m.G, m.B), 0.42),
-                },
-            }
-            : null;
-    }
-
-    // ---- Description --------------------------------------------------------------------------
-
-    /// <summary>
-    /// The description's folded height at the width it is laid out at (the text block is arranged
-    /// at its full height inside the clip): <see cref="DescriptionLines"/> lines with MORE over the
-    /// end of the last, the whole text on the glass sheet on a tap. A text that fits shows whole,
-    /// without MORE. Runs on each re-wrap (width, text).
-    /// </summary>
-    private void MeasureDescription()
-    {
-        var text = DescriptionText.Bounds.Height;
-        if (text <= 0) return;
-        var lineHeight = DescriptionText.LineHeight > 0 ? DescriptionText.LineHeight : DescriptionText.FontSize * 1.3;
-        var folded = Math.Min(text, lineHeight * DescriptionLines);
-        _descriptionOverflows = text > folded + 0.5;
-        SplitFoldedDescription();
-        DescriptionClip.Height = folded;
-        DescriptionFolded.IsVisible = _descriptionOverflows;
-        DescriptionText.Opacity = _descriptionOverflows ? 0 : 1;
-        DescriptionMore.IsVisible = _descriptionOverflows;
-    }
-
-    /// <summary>
-    /// The folded stand-in: the lines before the last folded one exactly as the full text wraps
-    /// them, then everything after as one unwrapped line cut at the edge, so it runs on under
-    /// MORE rather than stopping where the next word wrapped away.
-    /// </summary>
-    private void SplitFoldedDescription()
-    {
-        var full = DescriptionText.Text ?? "";
-        var lines = DescriptionText.TextLayout.TextLines;
-        if (!_descriptionOverflows || lines.Count < DescriptionLines)
-        {
-            DescriptionFoldedHead.Text = full;
-            DescriptionFoldedTail.Text = null;
-            return;
-        }
-        var split = Math.Clamp(lines[DescriptionLines - 1].FirstTextSourceIndex, 0, full.Length);
-        DescriptionFoldedHead.Text = full[..split].TrimEnd();
-        DescriptionFoldedHead.IsVisible = split > 0;
-        DescriptionFoldedTail.Text = full[split..].Replace('\n', ' ');
-    }
 }
 
 /// <summary>

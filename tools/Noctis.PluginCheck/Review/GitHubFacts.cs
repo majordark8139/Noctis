@@ -18,11 +18,15 @@ public sealed record RemoteFacts(RepoFacts? Source, AssetFacts? Asset, string? E
 /// <summary>A link split into its GitHub parts. Only github.com links parse.</summary>
 public static partial class GitHubLinks
 {
-    [GeneratedRegex(@"^https://github\.com/(?<o>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?<r>[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?$", RegexOptions.CultureInvariant)]
-    private static partial Regex RepoPattern();
+    private static readonly Regex s_repoPattern = new(
+        @"^https://github\.com/(?<o>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?<r>[A-Za-z0-9._-]{1,100}?)(?:\.git)?/?$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static Regex RepoPattern() => s_repoPattern;
 
-    [GeneratedRegex(@"^https://github\.com/(?<o>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?<r>[A-Za-z0-9._-]{1,100})/releases/download/(?<t>[^/?#]{1,200})/(?<f>[^/?#]{1,200})$", RegexOptions.CultureInvariant)]
-    private static partial Regex AssetPattern();
+    private static readonly Regex s_assetPattern = new(
+        @"^https://github\.com/(?<o>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?<r>[A-Za-z0-9._-]{1,100})/releases/download/(?<t>[^/?#]{1,200})/(?<f>[^/?#]{1,200})$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static Regex AssetPattern() => s_assetPattern;
 
     /// <summary>https://github.com/owner/repo (a trailing ".git" or "/" is fine).</summary>
     public static bool TryParseRepo(string? url, out string owner, out string repo)

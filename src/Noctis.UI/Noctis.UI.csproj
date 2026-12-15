@@ -21,6 +21,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Noctis" />
     <InternalsVisibleTo Include="Noctis.Tests" />
+    <InternalsVisibleTo Include="Noctis.Mobile" />
   </ItemGroup>
 
   <ItemGroup>

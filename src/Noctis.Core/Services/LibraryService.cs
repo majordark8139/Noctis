@@ -11,7 +11,7 @@ namespace Noctis.Services;
 /// </summary>
 public class LibraryService : ILibraryService
 {
-    private const int CurrentMetadataSchemaVersion = 14;
+    private const int CurrentMetadataSchemaVersion = 15;
     // v3: album track order normalized (disc 0 → 1, missing track numbers last)
     private const int CurrentIndexCacheVersion = 3;
     // Throttle scan progress so a large library (tens of thousands of files)
@@ -21,6 +21,8 @@ public class LibraryService : ILibraryService
     // How often (ms) to surface scan-in-progress tracks to the library views so
     // they populate live instead of staying empty until the whole scan finishes.
     private const int ProgressivePublishMs = 1500;
+    // Covers filling in during the artwork pass (ExtractArtworkProgressivelyAsync).
+    internal const int ArtworkPublishMs = 4000;
 
     private readonly IMetadataService _metadata;
     private readonly IPersistenceService _persistence;
@@ -48,6 +50,8 @@ public class LibraryService : ILibraryService
     // AppSettings.AlbumLinks (Link Tracks From, Discord 11-11), read with the hidden folders and
     // replaced (never mutated) by Link/UnlinkAlbumTracksAsync and the rebuild's re-key follow.
     private volatile List<AlbumLink> _albumLinks = new();
+    // AppSettings.AlbumSongLinks (single songs listed from another release, Discord 12-13).
+    private volatile List<AlbumSongLink> _albumSongLinks = new();
     private readonly SemaphoreSlim _groupingWriteGate = new(1, 1);
 
     // Last VisibleTracks result, keyed by the exact _tracks list and hidden array it came
@@ -130,6 +134,91 @@ public class LibraryService : ILibraryService
         _tagWriter = tagWriter;
         _syncRecorder = syncRecorder;
         _fileSystem = fileSystem ?? new LocalFileSystemSource();
+        PendingAlbumWrites.Register(this, FindPendingAlbumWrite, PendingAlbumWriteHonoured);
+    }
+
+    /// <summary>
+    /// Every song with a pending album write, hidden folders' and the Inbox's too, by
+    /// <see cref="PendingKey"/>. Kept apart from the id lookup (<see cref="_trackIndex"/>),
+    /// which holds the visible songs only (RebuildIndexesCoreAsync), so a hidden song's waiting
+    /// write was never found and the next save of its file skipped it. Filled when a write is
+    /// left pending and on every rebuild (songs loaded with one); a song no longer in the
+    /// library drops out at the next rebuild.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Track> _pendingAlbumFiles =
+        new(PathComparison.Comparer);
+
+    /// <summary>
+    /// A file path as the library compares them: the full path (<see cref="NormalizePath"/>, as
+    /// a scan and <see cref="TrackIdForPath"/> take it), matched with <see cref="PathComparison"/>
+    /// (case-insensitive on Windows and macOS, case-sensitive on Linux). A long
+    /// path or UNC prefix ("\\?\C:\…", "\\?\UNC\server\…") is taken off first, so the same
+    /// file matches however a writer spells it. Links are not resolved, as the scan does not.
+    /// </summary>
+    internal static string PendingKey(string path)
+    {
+        var p = path;
+        if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) p = @"\\" + p[8..];
+        else if (p.StartsWith(@"\\?\", StringComparison.Ordinal) || p.StartsWith(@"\\.\", StringComparison.Ordinal)) p = p[4..];
+        return TryNormalizePath(p) ?? p;
+    }
+
+    /// <summary>The library's song at <paramref name="path"/> with a pending album write
+    /// (<see cref="PendingAlbumWrites"/>), or null. Every tag save of any file asks: one path
+    /// normalisation and one dictionary lookup, nothing at all while no write is pending.</summary>
+    private Track? FindPendingAlbumWrite(string path)
+    {
+        if (_pendingAlbumFiles.IsEmpty) return null;
+        return _pendingAlbumFiles.TryGetValue(PendingKey(path), out var t) && t.PendingAlbumWrite != null ? t : null;
+    }
+
+    /// <summary>Rebuild: every song carrying a pending album write is findable; songs that left
+    /// the library (removed, or replaced by a rescan of their file) are not.</summary>
+    private void IndexPendingAlbumWrites(IReadOnlyList<Track> allTracks)
+    {
+        foreach (var t in allTracks)
+            if (t.PendingAlbumWrite != null)
+                _pendingAlbumFiles[PendingKey(t.FilePath)] = t;
+        if (_pendingAlbumFiles.IsEmpty) return;
+        var live = new HashSet<Track>(allTracks, ReferenceEqualityComparer.Instance);
+        foreach (var (key, t) in _pendingAlbumFiles)
+            if (t.PendingAlbumWrite == null || !live.Contains(t))
+                _pendingAlbumFiles.TryRemove(new KeyValuePair<string, Track>(key, t));
+    }
+
+    /// <summary>Sets (or clears) <paramref name="t"/>'s pending album write and its retry flag.</summary>
+    private void SetPendingAlbumWrite(Track t, AlbumFileWrite? write)
+    {
+        t.PendingAlbumWrite = write;
+        t.AlbumGroupingUnwritten = write != null;
+        var key = PendingKey(t.FilePath);
+        if (write != null) _pendingAlbumFiles[key] = t;
+        else _pendingAlbumFiles.TryRemove(new KeyValuePair<string, Track>(key, t));
+    }
+
+    /// <summary>
+    /// The song's file took its pending album write (the retry pass, or another save of the file
+    /// that wrote it first): what the grouping's tags replaced goes to Undo, and the write is done.
+    /// A write replaced meanwhile (grouped or undone again) is left for its own turn.
+    /// </summary>
+    private void PendingAlbumWriteDone(Track t, AlbumFileWrite write, RawTagSnapshot? replaced)
+    {
+        if (!ReferenceEquals(t.PendingAlbumWrite, write)) return;
+        if (replaced != null && write.Tags != null && t.GroupUndo is { } undo && AlbumUndo.Applies(t, undo))
+            undo.Raw = AlbumUndo.Keep(undo.Raw, replaced);
+        SetPendingAlbumWrite(t, null);
+    }
+
+    private void PendingAlbumWriteHonoured(Track t, AlbumFileWrite write, RawTagSnapshot? replaced)
+    {
+        if (!ReferenceEquals(t.PendingAlbumWrite, write)) return;
+        PendingAlbumWriteDone(t, write, replaced);
+        DebugLog.Write("Library", "Album grouping: a waiting album write went into another save of the file");
+        _ = Task.Run(async () =>
+        {
+            try { await SaveAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DebugLog.Write("Library", $"Album grouping: save after a waiting write failed: {ex.Message}"); }
+        });
     }
 
     /// <summary>Batches rating/lyrics tag writes until the user is idle (null = write immediately).</summary>
@@ -181,6 +270,7 @@ public class LibraryService : ILibraryService
     private async Task ScanCoreAsync(IEnumerable<string> folders, CancellationToken ct)
     {
         var scanStarted = Environment.TickCount64;
+        var phaseSpan = ScanSpans.Start();
         var settings = await _persistence.LoadSettingsAsync();
         // Refresh the artwork-toggle mirror from the persisted settings so even a
         // scan that starts before SettingsViewModel finishes loading honors it.
@@ -318,11 +408,13 @@ public class LibraryService : ILibraryService
                     // seen as songs and albums vanishing after launch with Scan on Startup); a
                     // file that is gone leaves at the final publish. Snapshot first: a re-read
                     // file's fresh tags win over the original.
+                    var span = ScanSpans.Start();
                     _tracks = snapshot.Concat(originalTracks).Concat(carriedRemote)
                         .GroupBy(t => t.Id).Select(g => g.First())
                         .OrderBy(t => t.Artist).ThenBy(t => t.Album)
                         .ThenBy(t => t.DiscNumber).ThenBy(t => t.TrackNumber).ToList();
                     await RebuildIndexesAsync(persistCache: false, reuseUnchangedAlbums: true).ConfigureAwait(false);
+                    ScanSpans.Add("scan: publish rebuild", span);
                     didPublishPartial = true;
                     LibraryUpdated?.Invoke(this, EventArgs.Empty);
                 }
@@ -344,6 +436,9 @@ public class LibraryService : ILibraryService
                 MaxDegreeOfParallelism = GetScanParallelism(),
                 CancellationToken = ct
             };
+            // The album covers read below (one per album) go into buffers this walk reuses and
+            // lets go of when it ends (PictureBytes).
+            var pictureBuffers = NewPictureBufferPool();
 
             void ReportProgress(int processed)
             {
@@ -382,7 +477,14 @@ public class LibraryService : ILibraryService
 
                     // Read metadata (and the embedded cover, already in memory) for new/changed files
                     tagOpen.Note(filePath);
-                    var track = _metadata.ReadTrackMetadata(entry, out var embeddedArt);
+                    // Every song's picture is fingerprinted (per-track covers), but its bytes are
+                    // only wanted while its album has no cover claimed below.
+                    var span = ScanSpans.Start();
+                    var track = _metadata.ReadTrackMetadata(entry,
+                        t => t.AlbumId != Track.UnknownAlbumBucketId && !albumArtClaimed.ContainsKey(t.AlbumId),
+                        pictureBuffers, out var embeddedArt, out var artFingerprint);
+                    ScanSpans.Add("scan: tag read", span);
+                    using var embeddedArtLease = embeddedArt;
                     if (track != null)
                     {
                         // Use file path hash as stable ID so rescans don't create duplicates
@@ -401,7 +503,7 @@ public class LibraryService : ILibraryService
                             RestoreReturningUserState(track, journal);
                             firstSeen.Add(track);
                         }
-                        track.ArtworkHash = TrackArtwork.Fingerprint(embeddedArt);
+                        track.ArtworkHash = artFingerprint;
                         freshlyRead.TryAdd(track.Id, 0);
                         newTracks.Add(track);
                         Interlocked.Increment(ref changedCount);
@@ -411,6 +513,7 @@ public class LibraryService : ILibraryService
                         // tracks during the scan. Folder-art fallback runs after the scan.
                         if (embeddedArt != null && albumArtClaimed.TryAdd(track.AlbumId, true))
                         {
+                            var saveSpan = ScanSpans.Start();
                             if (existing != null)
                             {
                                 // A file we already knew was re-tagged: its embedded cover is
@@ -419,12 +522,13 @@ public class LibraryService : ILibraryService
                                 // reached the cache until the user wiped it. Only when the
                                 // picture itself changed, though (EmbeddedArtChanged).
                                 if (EmbeddedArtChanged(existing, track))
-                                    RefreshAlbumArtworkIfChanged(track.AlbumId, embeddedArt);
+                                    RefreshAlbumArtworkIfChanged(track.AlbumId, embeddedArt.Memory);
                             }
                             else if (!File.Exists(_persistence.GetArtworkPath(track.AlbumId)))
                             {
-                                _persistence.SaveArtwork(track.AlbumId, embeddedArt);
+                                _persistence.SaveArtworkForPass(track.AlbumId, embeddedArt.Memory);
                             }
+                            ScanSpans.Add("scan: cover save", saveSpan);
                         }
                     }
                     else
@@ -738,8 +842,12 @@ public class LibraryService : ILibraryService
         // into the views live instead of all at once at the end. Groups are complete
         // here (post-scan), and each cover comes from the album's lowest disc/track
         // representative — stable across scans.
+        ScanSpans.Add("phase: walk and tag reads (wall)", phaseSpan);
         DebugLog.Write("Scan", "artwork extract: start");
+        phaseSpan = ScanSpans.Start();
         var extractedCovers = await ExtractArtworkProgressivelyAsync(newTracks, ct);
+        ScanSpans.Add("phase: artwork pass (wall)", phaseSpan);
+        phaseSpan = ScanSpans.Start();
         DebugLog.Write("Scan", $"artwork extract: done ({extractedCovers} cached)");
         if (!ct.IsCancellationRequested)
         {
@@ -800,12 +908,15 @@ public class LibraryService : ILibraryService
             }
         }, ct);
 
+        ScanSpans.Add("phase: after the artwork pass (wall)", phaseSpan);
         DebugLog.Write("Scan", $"done ({_tracks.Count} tracks, t={Environment.TickCount64 - scanStarted}ms)");
         LibraryUpdated?.Invoke(this, EventArgs.Empty);
         RaiseTracksAdded(firstSeen);
         // Tag reads and artwork extraction above leave large dead arrays behind;
-        // every caller (startup, Settings rescan, folder watcher) gets the trim.
-        MemoryTrim.RequestAfterIdle("scan");
+        // every caller (startup, Settings rescan, folder watcher) gets the trim. Compacting:
+        // the pictures were large-object-heap arrays, and only a compaction of that heap hands
+        // the room they took back to the system (MemoryTrim decides when it may run).
+        MemoryTrim.RequestCompactAfterIdle("scan");
     }
 
     /// <summary>
@@ -880,6 +991,15 @@ public class LibraryService : ILibraryService
     /// Albums that already have a cached cover cost one existence probe and no file
     /// reads. Returns the number of albums whose cover was extracted and cached.
     /// </summary>
+    // GitHub #283: albums looked at and found without art (see ArtlessAlbumMemo).
+    private ArtlessAlbumMemo? _artlessAlbums;
+    private ArtlessAlbumMemo ArtlessAlbums => LazyInitializer.EnsureInitialized(ref _artlessAlbums, () =>
+    {
+        string? dir = null;
+        try { dir = _persistence.DataDirectory; } catch { /* a persistence without a folder: memory only */ }
+        return new ArtlessAlbumMemo(string.IsNullOrWhiteSpace(dir) ? null : Path.Combine(dir, "artwork_none.json"));
+    });
+
     private async Task<int> ExtractArtworkProgressivelyAsync(IReadOnlyCollection<Track> scanned, CancellationToken ct)
     {
         var artGroups = scanned
@@ -892,18 +1012,28 @@ public class LibraryService : ILibraryService
             .ToList();
         if (artGroups.Count == 0) return 0;
 
+        var extracted = 0;
         // Publish loop: while art is extracted, periodically rebuild the indexes
         // (so newly saved covers attach to their albums) and notify the views.
-        // Throttled by time so cover-heavy libraries don't flood the UI.
+        // Throttled by time so cover-heavy libraries don't flood the UI, and only when a cover
+        // was saved since the last one: each publish rebuilds every list in every open view,
+        // and a cover rebuild of 1,341 albums published every 1.4 s for minutes (12-14),
+        // whether or not anything new had arrived (an album without art, a slow disk).
         using var pubCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         async Task PublishLoopAsync()
         {
+            var published = 0;
             try
             {
                 while (!pubCts.Token.IsCancellationRequested)
                 {
-                    await Task.Delay(ProgressivePublishMs, pubCts.Token).ConfigureAwait(false);
+                    await Task.Delay(ArtworkPublishMs, pubCts.Token).ConfigureAwait(false);
+                    var now = Volatile.Read(ref extracted);
+                    if (now == published) continue;
+                    published = now;
+                    var span = ScanSpans.Start();
                     await RebuildIndexesAsync(persistCache: false, reuseUnchangedAlbums: true).ConfigureAwait(false);
+                    ScanSpans.Add("pass: publish rebuild", span);
                     LibraryUpdated?.Invoke(this, EventArgs.Empty);
                 }
             }
@@ -912,14 +1042,16 @@ public class LibraryService : ILibraryService
         }
         var publish = PublishLoopAsync();
 
-        var extracted = 0;
         // Albums whose representative file carries no picture and whose folder has no
         // cover image: they show the grid's note placeholder, and this line in the
         // session log is how a "some covers don't load" report can be told apart from a
         // decode problem without the reporter's files.
         var noArt = new ConcurrentBag<string>();
+        var stillArtless = 0;
+        var artless = ArtlessAlbums;
         // Developer Mode: names each file right before TagLib re-opens it (#97).
         var artOpen = new CappedBreadcrumb("Scan", "art: open");
+        var pictureBuffers = NewPictureBufferPool();
         try
         {
             await Task.Run(() =>
@@ -931,16 +1063,29 @@ public class LibraryService : ILibraryService
                         if (ct.IsCancellationRequested) return;
                         var rep = Album.SelectArtworkRepresentative(g.ToList());
                         if (rep == null) return;
+                        // GitHub #283: found without art before and nothing changed since: not opened again.
+                        var stamp = ArtlessAlbumMemo.Probe(rep.FilePath);
+                        if (stamp is not null && artless.StillArtless(g.Key, stamp))
+                        {
+                            Interlocked.Increment(ref stillArtless);
+                            return;
+                        }
                         artOpen.Note(rep.FilePath);
-                        var artBytes = _metadata.ExtractAlbumArt(rep.FilePath);
+                        var readSpan = ScanSpans.Start();
+                        using var artBytes = _metadata.ExtractAlbumArt(rep.FilePath, pictureBuffers);
+                        ScanSpans.Add("pass: art read", readSpan);
                         if (artBytes is { Length: > 0 })
                         {
-                            _persistence.SaveArtwork(g.Key, artBytes);
+                            var saveSpan = ScanSpans.Start();
+                            _persistence.SaveArtworkForPass(g.Key, artBytes.Memory);
+                            ScanSpans.Add("pass: cover save", saveSpan);
                             Interlocked.Increment(ref extracted);
+                            artless.Forget(g.Key);
                         }
                         else
                         {
                             noArt.Add($"{rep.Album} — {(string.IsNullOrWhiteSpace(rep.AlbumArtist) ? rep.Artist : rep.AlbumArtist)}");
+                            if (stamp is not null) artless.MarkArtless(g.Key, stamp);
                         }
                     });
             }, ct);
@@ -949,7 +1094,10 @@ public class LibraryService : ILibraryService
         {
             pubCts.Cancel();
             try { await publish.ConfigureAwait(false); } catch { /* publisher already stopping */ }
+            artless.Save();
         }
+        if (stillArtless > 0)
+            DebugLog.Write("Library", $"artwork: {stillArtless} album(s) without art unchanged since last checked, not opened");
         if (!noArt.IsEmpty)
         {
             var names = noArt.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
@@ -978,24 +1126,15 @@ public class LibraryService : ILibraryService
     /// The cache path is stable (keyed by AlbumId), which is why an overwrite plus an
     /// invalidate — not a new path — is what makes the UI pick the new picture up.
     /// </summary>
-    private bool RefreshAlbumArtworkIfChanged(Guid albumId, byte[]? freshBytes)
+    private bool RefreshAlbumArtworkIfChanged(Guid albumId, ReadOnlyMemory<byte> freshBytes)
     {
         if (albumId == Track.UnknownAlbumBucketId) return false;
-        if (freshBytes is not { Length: > 0 }) return false;
+        if (freshBytes.IsEmpty) return false;
 
         var artPath = _persistence.GetArtworkPath(albumId);
-        try
-        {
-            if (File.Exists(artPath))
-            {
-                var cached = File.ReadAllBytes(artPath);
-                if (cached.AsSpan().SequenceEqual(freshBytes)) return false;
-            }
-        }
-        catch
-        {
-            // Unreadable cache file — rewrite it below.
-        }
+        // A cover stored re-encoded answers by the fingerprint of what it was made from; one
+        // stored as it came, by its bytes. An unreadable cache file is rewritten below.
+        if (CoverCacheStamp.HoldsSource(artPath, freshBytes.Span)) return false;
 
         _persistence.SaveArtwork(albumId, freshBytes);
         ArtworkFileReplaced?.Invoke(artPath);
@@ -1093,6 +1232,9 @@ public class LibraryService : ILibraryService
         catch { /* unreadable folder: treat as empty */ }
 
         var changed = 0;
+        // One file per picture (SharedTrackCovers): an odd track whose picture another song's own
+        // cover file already holds gets a second name for that file instead of a copy.
+        var shared = new SharedCoverIndex(_persistence, tracks, ownFiles);
         // Developer Mode: names each file right before TagLib re-opens it (#97).
         var artOpen = new CappedBreadcrumb("Scan", "track art: open");
         foreach (var album in tracks.Where(t => wanted.Contains(t.AlbumId)).GroupBy(t => t.AlbumId))
@@ -1106,8 +1248,8 @@ public class LibraryService : ILibraryService
             {
                 var albumPath = _persistence.GetArtworkPath(album.Key);
                 string? current = null;
-                try { if (File.Exists(albumPath)) current = TrackArtwork.Fingerprint(File.ReadAllBytes(albumPath)); }
-                catch { /* unreadable cache: let the majority decide */ }
+                // Unreadable cache: null, and the majority decides.
+                if (File.Exists(albumPath)) current = CoverCacheStamp.SourceFingerprintOfFile(albumPath);
 
                 var (albumHash, oddTracks) = TrackArtwork.Resolve(albumTracks.Select(t => (t.Id, t.ArtworkHash)), current);
                 odd = oddTracks.ToHashSet();
@@ -1133,10 +1275,16 @@ public class LibraryService : ILibraryService
                 {
                     // An unchanged odd track keeps the file it already has.
                     if (hasOwn && !freshlyRead.Contains(t.Id)) continue;
+                    if (shared.TryLink(t.ArtworkHash, own))
+                    {
+                        changed++;
+                        continue;
+                    }
                     artOpen.Note(t.FilePath);
                     var bytes = _metadata.ExtractEmbeddedArt(t.FilePath);
                     if (bytes == null) continue;
                     _persistence.SaveTrackArtwork(t.Id, bytes);
+                    shared.Wrote(TrackArtwork.Fingerprint(bytes), own);
                     changed++;
                 }
                 else if (hasOwn)
@@ -1226,36 +1374,58 @@ public class LibraryService : ILibraryService
     // and two passes at once would just read the same files twice.
     private int _artworkBackfillActive;
 
+    // Set by every request. A pass walks the list of missing covers it took when it
+    // started, so a request arriving while it runs used to be dropped: Clear Artwork Cache
+    // during the startup heal deleted the covers that pass had already written and its own
+    // heal returned at the guard, leaving those albums bare until the next scan. The pass
+    // running now goes round once more instead, over a fresh list.
+    private int _artworkBackfillRequested;
+
     /// <inheritdoc />
     public async Task<int> BackfillMissingArtworkAsync(CancellationToken ct = default)
     {
-        if (Interlocked.CompareExchange(ref _artworkBackfillActive, 1, 0) != 0)
-            return 0;
-        try
+        Interlocked.Exchange(ref _artworkBackfillRequested, 1);
+        var total = 0;
+        // Re-checked after the guard is released: a request that found it held just before
+        // the release is otherwise answered by nobody.
+        while (Volatile.Read(ref _artworkBackfillRequested) == 1
+               && Interlocked.CompareExchange(ref _artworkBackfillActive, 1, 0) == 0)
         {
-            var tracks = _tracks;
-            if (tracks.Count == 0) return 0;
-
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, ct);
-            var extracted = await ExtractArtworkProgressivelyAsync(tracks, linked.Token);
-            if (extracted > 0 && !linked.Token.IsCancellationRequested)
+            try
             {
-                // Persist the rebuilt indexes: the launch fast path restores each
-                // album's ArtworkPath straight from the index cache without checking
-                // disk, so an unpersisted heal would look lost again on next start.
-                await RebuildIndexesAsync(reuseUnchangedAlbums: true);
-                LibraryUpdated?.Invoke(this, EventArgs.Empty);
+                while (Interlocked.Exchange(ref _artworkBackfillRequested, 0) == 1)
+                {
+                    var tracks = _tracks;
+                    if (tracks.Count == 0) continue;
+
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, ct);
+                    var extracted = await ExtractArtworkProgressivelyAsync(tracks, linked.Token);
+                    total += extracted;
+                    if (extracted > 0 && !linked.Token.IsCancellationRequested)
+                    {
+                        // Persist the rebuilt indexes: the launch fast path restores each
+                        // album's ArtworkPath straight from the index cache without checking
+                        // disk, so an unpersisted heal would look lost again on next start.
+                        await RebuildIndexesAsync(reuseUnchangedAlbums: true);
+                        LibraryUpdated?.Invoke(this, EventArgs.Empty);
+                    }
+                    // Cancelled: a request still pending is left for the next caller.
+                    if (linked.Token.IsCancellationRequested) return total;
+                }
             }
-            return extracted;
+            catch (OperationCanceledException)
+            {
+                return total;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _artworkBackfillActive, 0);
+                // Each cover was read whole (a large-object-heap array of up to ~15 MB): give the
+                // room back once the pass is over (Clear Artwork Cache, the startup heal).
+                if (total > 0) MemoryTrim.RequestCompactAfterIdle("artwork heal");
+            }
         }
-        catch (OperationCanceledException)
-        {
-            return 0;
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _artworkBackfillActive, 0);
-        }
+        return total;
     }
 
     public async Task ImportFilesAsync(IEnumerable<string> filePaths, CancellationToken ct = default, IProgress<int>? progress = null)
@@ -1301,6 +1471,10 @@ public class LibraryService : ILibraryService
             .Where(File.Exists)
             .Where(p => MetadataService.SupportedExtensions.Contains(Path.GetExtension(p)))
             .Where(p => !MetadataService.IsOwnTempFile(p))
+            // A song's music video clip is played with its song, not imported as one (12-01).
+            .Where(p => !MusicVideoClips.IsSongClip(p))
+            // Nor is an album's animated cover beside its music (12-12).
+            .Where(p => !AnimatedCoverLocator.IsAlbumLoop(p))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -1731,6 +1905,7 @@ public class LibraryService : ILibraryService
         _tracks = updated;
         DeleteOrphanedArtwork(new[] { track });
         await ExcludeFilePathsAndCleanFoldersAsync(new[] { track.FilePath });
+        await DropSongLinksOfAsync(new[] { track });
         await RebuildIndexesAsync();
         await SaveAsync();
         await _sqliteIndex.DeleteTracksAsync(new[] { id });
@@ -1748,10 +1923,32 @@ public class LibraryService : ILibraryService
 
         DeleteOrphanedArtwork(removedTracks);
         await ExcludeFilePathsAndCleanFoldersAsync(removedTracks.Select(t => t.FilePath));
+        await DropSongLinksOfAsync(removedTracks);
         await RebuildIndexesAsync();
         await SaveAsync();
         await _sqliteIndex.DeleteTracksAsync(idSet);
         LibraryUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Remove from Library took <paramref name="removed"/> out on purpose: the song links
+    /// naming one of them go, and so do those of an album none of whose own songs is left (the
+    /// album was removed). A song that is only missing (hidden folder, unplugged drive, a rescan
+    /// that did not find it) keeps its links: this runs on the removal paths only.</summary>
+    private async Task DropSongLinksOfAsync(IReadOnlyCollection<Track> removed)
+    {
+        var links = _albumSongLinks;
+        if (links.Count == 0 || removed.Count == 0) return;
+        var ids = new HashSet<Guid>(removed.Select(t => t.Id));
+        var goneAlbums = new HashSet<Guid>();
+        foreach (var albumId in removed.Select(t => t.AlbumId).Distinct())
+        {
+            if (_albumIndex.TryGetValue(albumId, out var album) && album.Tracks.All(t => ids.Contains(t.Id)))
+                goneAlbums.Add(albumId);
+        }
+        var next = links.Where(l => !ids.Contains(l.TrackId) && !goneAlbums.Contains(l.AlbumId)).ToList();
+        if (next.Count == links.Count) return;
+        _albumSongLinks = next;
+        await SaveAlbumSongLinksAsync(next).ConfigureAwait(false);
     }
 
     private static bool IsServerTrack(Track t) => t.SourceType == SourceType.NoctisServer;
@@ -1901,7 +2098,9 @@ public class LibraryService : ILibraryService
         && a.FilePath == b.FilePath
         // A ReplayGain scan on the desktop changes nothing else: the new values must still land.
         && a.ReplayGainTrackDb == b.ReplayGainTrackDb && a.ReplayGainTrackPeak == b.ReplayGainTrackPeak
-        && a.ReplayGainAlbumDb == b.ReplayGainAlbumDb;
+        && a.ReplayGainAlbumDb == b.ReplayGainAlbumDb
+        // Songs synced before the computer sent the explicit flag take it with the next sync.
+        && a.IsExplicit == b.IsExplicit;
 
     /// <summary>
     /// Deletes cached covers for albums that no longer have any tracks after a
@@ -2240,7 +2439,7 @@ public class LibraryService : ILibraryService
                     // Last and on its own task: the v11 label and v12 genre passes can take many minutes on a
                     // hard disk and nothing above should wait for it.
                     if (_labelBackfillPending || _genreBackfillPending || _mp3LengthBackfillPending || _versionBackfillPending
-                        || _tracks.Any(NeedsReplayGainRead))
+                        || _wavPackHybridBackfillPending || _tracks.Any(NeedsReplayGainRead))
                         LabelBackfill = Task.Run(RunTagBackfillsAsync);
                 }
                 catch (Exception ex)
@@ -2287,6 +2486,7 @@ public class LibraryService : ILibraryService
             _albumGroupingEnabled = settings.AlbumGroupingEnabled;
             _albumGroupingWriteTags = settings.AlbumGroupingWriteTags;
             _albumLinks = settings.AlbumLinks?.ToList() ?? new List<AlbumLink>();
+            _albumSongLinks = settings.AlbumSongLinks?.ToList() ?? new List<AlbumSongLink>();
         }
         catch (Exception ex)
         {
@@ -2307,6 +2507,19 @@ public class LibraryService : ILibraryService
             DebugLog.Write("Library", $"Failed to save library: {ex.Message}");
             System.Diagnostics.Debug.WriteLine($"[LibraryService] Failed to save library: {ex.Message}");
         }
+    }
+
+    public async Task SaveLyricsAsync(IReadOnlyCollection<Track> tracks)
+    {
+        try
+        {
+            if (await _persistence.CommitLyricsAsync(tracks)) return;
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Library", $"Failed to save lyrics: {ex.Message}");
+        }
+        await SaveAsync();
     }
 
     // False once the user-state journal in library.db proved unusable this session
@@ -2521,6 +2734,16 @@ public class LibraryService : ILibraryService
         await SaveTrackUserStateAsync(changed);
     }
 
+    /// <inheritdoc />
+    public async Task ApplyTrackUserStateAsync(Track track, Action<Track> apply)
+    {
+        var (rating, disliked) = (track.Rating, track.IsDisliked);
+        apply(track);
+        await SaveTrackUserStateAsync(new[] { track });
+        if (track.Rating != rating || track.IsDisliked != disliked)
+            QueueRatingTagWrites(new[] { track });
+    }
+
     /// <summary>
     /// Persists rating tags to the audio files on a worker thread (best effort —
     /// the library JSON saved above is the source of truth if a file is locked/read-only).
@@ -2576,6 +2799,10 @@ public class LibraryService : ILibraryService
         // after a rescan, and the next hide/link wrote them back into settings.json.
         _hiddenFolders = Array.Empty<string>();
         _albumLinks = new List<AlbumLink>();
+        _albumSongLinks = new List<AlbumSongLink>();
+        // GitHub #283: the albums found without art (artwork_none.json, deleted by the reset): forget
+        // the loaded copy too, or the next change wrote it back.
+        _artlessAlbums = null;
         await _persistence.SaveLibraryAsync(_tracks);
         await _sqliteIndex.ClearAsync();
         // The ratings / favorites / play counts journal too: it outlives scans on purpose (a
@@ -2664,6 +2891,8 @@ public class LibraryService : ILibraryService
         var previousAlbumIndex = _albumIndex;
         var links = _albumLinks;
         List<AlbumLink>? remappedLinks = null;
+        var songLinks = _albumSongLinks;
+        List<AlbumSongLink>? remappedSongLinks = null;
 
         var (albums, artists, trackIndex, albumIndex, artistGroupingSignature) = await Task.Run(() =>
         {
@@ -2672,6 +2901,10 @@ public class LibraryService : ILibraryService
             // does not depend on what is shown. A no-op once the library is grouped.
             // GitHub #193: switched off (or no longer a candidate), a grouped song goes back to
             // the album it had before; a no-op once nothing is grouped.
+            // Undo Grouping: a song edited since its grouping drops what it had before (it no
+            // longer applies, and Undo must never overwrite the newer edit).
+            AlbumUndo.Prune(allTracks);
+            IndexPendingAlbumWrites(allTracks);
             albumMoves = AlbumGrouping.Restore(allTracks, grouping);
             if (grouping)
             {
@@ -2680,7 +2913,7 @@ public class LibraryService : ILibraryService
                 albumMoves.AddRange(grouped);
             }
             if (albumMoves.Count > 0)
-                CarryAlbumKeyedFiles(persistence, albumMoves);
+                CarryAlbumKeyedFiles(persistence, albumMoves, allTracks);
 
             // Build track lookup dictionary
             var ti = new Dictionary<Guid, Track>(tracks.Count);
@@ -2753,7 +2986,8 @@ public class LibraryService : ILibraryService
             // album to a new key first, then each edition gets its borrowed songs. Album.Tracks
             // keeps the own files, so the artwork and artist passes below are unchanged.
             remappedLinks = Services.AlbumLinks.Remap(links, previousAlbumIndex, ti, ai);
-            Services.AlbumLinks.Attach(ai, remappedLinks ?? links);
+            remappedSongLinks = Services.AlbumLinks.RemapSongs(songLinks, previousAlbumIndex, ti, ai);
+            Services.AlbumLinks.Attach(ai, remappedLinks ?? links, remappedSongLinks ?? songLinks, ti);
 
             // Aggregate artists by their grouping name only (GitHub #51: the primary
             // track artist, or the primary album artist when Settings says so).
@@ -2824,6 +3058,11 @@ public class LibraryService : ILibraryService
             _albumLinks = remappedLinks;
             await SaveAlbumLinksAsync(remappedLinks).ConfigureAwait(false);
         }
+        if (remappedSongLinks != null && ReferenceEquals(_albumSongLinks, songLinks))
+        {
+            _albumSongLinks = remappedSongLinks;
+            await SaveAlbumSongLinksAsync(remappedSongLinks).ConfigureAwait(false);
+        }
 
         if (albumMoves is { Count: > 0 })
         {
@@ -2878,6 +3117,48 @@ public class LibraryService : ILibraryService
         await SaveAlbumLinksAsync(next);
         await RebuildIndexesAsync();
         LibraryUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<AlbumSongLink> AlbumSongLinks => _albumSongLinks;
+
+    /// <inheritdoc />
+    public Task LinkAlbumSongsAsync(IReadOnlyList<AlbumSongLink> links)
+        => ChangeAlbumSongLinksAsync(Services.AlbumLinks.WithSongs(_albumSongLinks, links));
+
+    /// <inheritdoc />
+    public Task UnlinkAlbumSongAsync(Guid albumId, Guid trackId)
+        => ChangeAlbumSongLinksAsync(Services.AlbumLinks.WithoutSong(_albumSongLinks, albumId, trackId));
+
+    /// <inheritdoc />
+    public Task SetAlbumSongLinksAsync(IReadOnlyList<AlbumSongLink> links)
+        => ChangeAlbumSongLinksAsync(Services.AlbumLinks.WithSongs(Array.Empty<AlbumSongLink>(), links));
+
+    private async Task ChangeAlbumSongLinksAsync(List<AlbumSongLink> next)
+    {
+        if (Services.AlbumLinks.SameSongLinks(next, _albumSongLinks)) return;
+        _albumSongLinks = next;
+        // No ConfigureAwait(false): LibraryUpdated goes out on the caller's (UI) thread.
+        await SaveAlbumSongLinksAsync(next);
+        await RebuildIndexesAsync();
+        LibraryUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    private async Task SaveAlbumSongLinksAsync(List<AlbumSongLink> links)
+    {
+        try
+        {
+            var copy = links.Select(l => new AlbumSongLink
+            {
+                AlbumId = l.AlbumId, TrackId = l.TrackId, DiscNumber = l.DiscNumber,
+                TrackNumber = l.TrackNumber, ExtensionData = l.ExtensionData,
+            }).ToList();
+            await _persistence.UpdateSettingsAsync(s => s.AlbumSongLinks = copy).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Library", $"Album song links not saved: {ex.Message}");
+        }
     }
 
     private async Task SaveAlbumLinksAsync(List<AlbumLink> links)
@@ -3125,12 +3406,18 @@ public class LibraryService : ILibraryService
                 {
                     if (token.IsCancellationRequested) break;
                     var ok = false;
+                    var pending = t.PendingAlbumWrite;
+                    RawTagSnapshot? replaced = null;
                     if (t.HasFilesystemPath && !t.IsRemoteStream && t.SourceType is SourceType.Local or SourceType.Smb)
                     {
                         try
                         {
+                            // A grouping or Undo Grouping write the file has not taken: exactly
+                            // that write (its numbering, year, removed tags too), nothing else.
                             if (File.Exists(t.FilePath) && !File.GetAttributes(t.FilePath).HasFlag(FileAttributes.ReadOnly))
-                                ok = _metadata.WriteAlbumGrouping(t.FilePath, t.Album, t.AlbumArtist);
+                                ok = pending != null
+                                    ? _metadata.WriteAlbumTags(t.FilePath, pending, background: true, out replaced)
+                                    : _metadata.WriteAlbumGrouping(t.FilePath, t.Album, t.AlbumArtist);
                         }
                         catch (Exception ex)
                         {
@@ -3140,6 +3427,14 @@ public class LibraryService : ILibraryService
                     if (!ok)
                     {
                         unwritten.Add(t.HasFilesystemPath ? Path.GetFileName(t.FilePath) : t.Title);
+                        continue;
+                    }
+                    if (pending != null)
+                    {
+                        // What the grouping replaced, for Undo; the song's own state was set when
+                        // it was grouped (or undone) and stays.
+                        PendingAlbumWriteDone(t, pending, replaced);
+                        written.Add(t);
                         continue;
                     }
                     // The file names the album now: a real tag, never put back by Restore.
@@ -3192,26 +3487,48 @@ public class LibraryService : ILibraryService
         if (targets.Count == 0 || !Track.IsRealAlbumName(album) || string.IsNullOrWhiteSpace(albumArtist))
             return new AlbumGroupResult(Guid.Empty, 0, Array.Empty<string>());
 
-        // Album order, so the first song's old cover is the one the new album keeps.
-        targets.Sort(AlbumGrouping.AlbumOrder);
         var albumId = Track.ComputeAlbumId(albumArtist, album);
+        // Discord 12-01: source albums that number songs alike each become a disc of their own,
+        // in the order given (the album grouped into first); none when nothing collides.
+        var targetIds = targets.Select(t => t.Id).ToHashSet();
+        var staying = _tracks.Where(t => t.AlbumId == albumId && !targetIds.Contains(t.Id)).ToList();
+        var discs = AlbumGrouping.PlanDiscs(targets, staying, albumId);
+        // Album order (by the new discs), so the first song's old cover is the one the new album keeps.
+        targets.Sort(discs == null
+            ? AlbumGrouping.AlbumOrder
+            : (a, b) =>
+            {
+                var c = DiscFor(a).CompareTo(DiscFor(b));
+                return c != 0 ? c : AlbumGrouping.AlbumOrder(a, b);
+            });
         return await ReAlbumAsync(targets, album, albumArtist,
             apply: t =>
             {
+                (int Disc, int DiscCount)? disc = discs != null && discs.TryGetValue(t.Id, out var d) ? d : null;
                 // An album artist the grouping rule filled in (not from a tag) matches in the
                 // library but not in the file: write it too, or other apps and the next
                 // regroup still see the song split (GitHub #178).
                 var changed = !string.Equals(t.Album, album, StringComparison.Ordinal)
                               || !string.Equals(t.AlbumArtist, albumArtist, StringComparison.Ordinal)
                               || t.AlbumId != albumId
-                              || t.AlbumArtistFromTag != true;
+                              || t.AlbumArtistFromTag != true
+                              || (disc is { } n && (t.DiscNumber != n.Disc || t.DiscCount != n.DiscCount));
                 if (!changed) return false;
                 t.Album = album;
                 t.AlbumArtist = albumArtist;
+                if (disc is { } set)
+                {
+                    t.DiscNumber = set.Disc;
+                    t.DiscCount = set.DiscCount;
+                }
                 return true;
             },
-            write: t => _metadata.WriteTrackMetadata(t),
+            tagsFor: t => discs != null && discs.ContainsKey(t.Id)
+                ? AlbumTagWrite.GroupWithDisc(album, albumArtist, t)
+                : AlbumTagWrite.Group(album, albumArtist),
             logLabel: "Group into album (#178)");
+
+        int DiscFor(Track t) => discs!.TryGetValue(t.Id, out var d) ? d.Disc : (t.DiscNumber <= 0 ? 1 : t.DiscNumber);
     }
 
     /// <inheritdoc />
@@ -3254,20 +3571,22 @@ public class LibraryService : ILibraryService
                 AlbumMove.Apply(plans[t]);
                 return true;
             },
-            write: t => identity != null ? _metadata.WriteTrackMetadata(t, identity) : _metadata.WriteTrackMetadata(t),
+            tagsFor: t => AlbumTagWrite.Move(plans[t], identity),
             logLabel: "Move to album (#239)");
     }
 
     /// <summary>
     /// The shared body of Group into One Album (#178) and Move to Album (#239): each of
     /// <paramref name="targets"/> that <paramref name="apply"/> changes (it sets the new values
-    /// on the track and returns true) is written by <paramref name="write"/> and re-keyed to the
-    /// album. A file that cannot be written still moves in the library, is listed in the result
-    /// and is tried again later (Album and Album Artist only). Cached covers follow, then the
-    /// library is rebuilt, saved and LibraryUpdated raised.
+    /// on the track and returns true) gets the album tags <paramref name="tagsFor"/> gives written
+    /// into its file, those only (<see cref="IMetadataService.WriteAlbumTags"/>), and is re-keyed
+    /// to the album. A file that cannot be written still moves in the library, is listed in the
+    /// result and keeps the write (<see cref="Track.PendingAlbumWrite"/>) for the next pass.
+    /// Cached covers follow, then the library is rebuilt, saved and LibraryUpdated raised. Each
+    /// changed song keeps what it had before (<see cref="AlbumUndo"/>) for Undo Grouping.
     /// </summary>
     private async Task<AlbumGroupResult> ReAlbumAsync(List<Track> targets, string album, string albumArtist,
-        Func<Track, bool> apply, Func<Track, bool> write, string logLabel)
+        Func<Track, bool> apply, Func<Track, AlbumTagWrite> tagsFor, string logLabel)
     {
         var albumId = Track.ComputeAlbumId(albumArtist, album);
         var moves = new List<AlbumGrouping.Move>();
@@ -3278,34 +3597,53 @@ public class LibraryService : ILibraryService
         {
             foreach (var t in targets)
             {
+                var undo = AlbumUndo.Begin(t);
                 if (!apply(t)) continue;
                 grouped++;
-                // Through the metadata editor's writer, so every other tag is kept as the
-                // editor would. Streams and phone documents have no file to write here.
+                // Only the album tags: the song's other tags in the file stay as the file has
+                // them (the whole-song writer also wrote its artist with "feat." names merged,
+                // one composer of several, an analysed BPM and a Noctis-only rating). A write
+                // the file has not taken yet goes first. Streams and phone documents have no
+                // file to write here.
+                var pending = t.PendingAlbumWrite;
+                var file = new AlbumFileWrite
+                {
+                    Restore = pending?.Restore,
+                    RestoreValues = pending?.RestoreValues,
+                    Tags = pending?.Tags is { } earlier ? earlier.Then(tagsFor(t)) : tagsFor(t),
+                    Expected = AlbumUndo.Capture(t),
+                };
                 var written = false;
+                RawTagSnapshot? replaced = null;
                 if (t.HasFilesystemPath && !t.IsRemoteStream)
                 {
-                    try { written = write(t); }
+                    try { written = _metadata.WriteAlbumTags(t.FilePath, file, background: false, out replaced); }
                     catch (Exception ex) { DebugLog.Write("Library", $"{logLabel}: write failed for '{t.FilePath}': {ex.Message}"); }
                 }
                 if (!written)
                     unwritten.Add(t.HasFilesystemPath ? Path.GetFileName(t.FilePath) : t.Title);
                 // GitHub #201: a file that could be written later (read-only or held open now)
-                // is tried again by the next pass; streams and phone documents never can be.
-                t.AlbumGroupingUnwritten = !written && t.HasFilesystemPath && !t.IsRemoteStream
-                                           && t.SourceType is SourceType.Local or SourceType.Smb;
+                // is tried again by the next pass, with this same write; streams and phone
+                // documents never can be.
+                var retry = !written && t.HasFilesystemPath && !t.IsRemoteStream
+                            && t.SourceType is SourceType.Local or SourceType.Smb;
+                SetPendingAlbumWrite(t, retry ? file : null);
                 // The user's album artist: the grouping pass must not re-key it, written or not.
                 t.AlbumArtistFromTag = true;
+                // The album name is the file's own tag now, not its folder's.
+                if (written) t.AlbumFromFolder = false;
                 if (t.AlbumId != albumId)
                     moves.Add(new AlbumGrouping.Move(t.Id, t.AlbumId, albumId));
                 t.AlbumId = albumId;
+                AlbumUndo.Finish(t, undo, written ? replaced : null);
             }
         }, CancellationToken.None);
 
         if (grouped == 0)
             return new AlbumGroupResult(albumId, 0, Array.Empty<string>());
 
-        await Task.Run(() => CarryAlbumKeyedFiles(_persistence, moves), CancellationToken.None);
+        var all = _tracks;
+        await Task.Run(() => CarryAlbumKeyedFiles(_persistence, moves, all), CancellationToken.None);
         foreach (var t in targets) t.NotifyMetadataUpdated();
         await RebuildIndexesAsync();
         await SaveAsync();
@@ -3317,6 +3655,62 @@ public class LibraryService : ILibraryService
             (unwritten.Count > 0 ? $", {unwritten.Count} file(s) not written" : ""));
         LibraryUpdated?.Invoke(this, EventArgs.Empty);
         return new AlbumGroupResult(albumId, grouped, unwritten);
+    }
+
+    /// <inheritdoc />
+    public async Task<AlbumGroupResult> UndoAlbumGroupingAsync(IReadOnlyList<Track> tracks, CancellationToken ct = default)
+    {
+        var targets = AlbumUndo.UndoableSongs(tracks ?? Array.Empty<Track>());
+        if (targets.Count == 0)
+            return new AlbumGroupResult(Guid.Empty, 0, Array.Empty<string>());
+
+        var moves = new List<AlbumGrouping.Move>();
+        var unwritten = new List<string>();
+        await Task.Run(() =>
+        {
+            foreach (var t in targets)
+            {
+                var undo = t.GroupUndo!;
+                AlbumUndo.RestoreTags(t, undo);
+                // The file's entries the groupings replaced, put back exactly as they were. A
+                // grouping the file never took (still pending) is simply dropped: then there is
+                // nothing in the file to put back.
+                var file = AlbumUndo.FileWrite(undo, t.PendingAlbumWrite);
+                if (file != null) file.Expected = AlbumUndo.Capture(t);
+                var written = file == null;
+                if (file != null && t.HasFilesystemPath && !t.IsRemoteStream)
+                {
+                    try { written = _metadata.WriteAlbumTags(t.FilePath, file, background: false, out _); }
+                    catch (Exception ex) { DebugLog.Write("Library", $"Undo grouping: write failed for '{t.FilePath}': {ex.Message}"); }
+                }
+                if (!written)
+                    unwritten.Add(t.HasFilesystemPath ? Path.GetFileName(t.FilePath) : t.Title);
+                // As a grouping (GitHub #201): a file that can be written later gets this same
+                // write from the next pass, removed tags included.
+                var retry = !written && t.HasFilesystemPath && !t.IsRemoteStream
+                            && t.SourceType is SourceType.Local or SourceType.Smb;
+                SetPendingAlbumWrite(t, retry ? file : null);
+                var from = t.AlbumId;
+                AlbumUndo.RestoreState(t, undo);
+                if (from != t.AlbumId)
+                    moves.Add(new AlbumGrouping.Move(t.Id, from, t.AlbumId));
+            }
+        }, CancellationToken.None);
+
+        // Cached covers and pins go back the way ReAlbumAsync carried them forward.
+        var all = _tracks;
+        await Task.Run(() => CarryAlbumKeyedFiles(_persistence, moves, all), CancellationToken.None);
+        foreach (var t in targets) t.NotifyMetadataUpdated();
+        await RebuildIndexesAsync();
+        await SaveAsync();
+        try { await _sqliteIndex.UpsertTracksAsync(targets, CancellationToken.None); }
+        catch (Exception ex) { DebugLog.Write("Library", $"Undo grouping: index update failed: {ex.Message}"); }
+        if (moves.Count > 0)
+            await RepointPinnedAlbumsAsync(moves, _tracks);
+        DebugLog.Write("Library", $"Undo grouping: {targets.Count} song(s) back on their own album" +
+            (unwritten.Count > 0 ? $", {unwritten.Count} file(s) not written" : ""));
+        LibraryUpdated?.Invoke(this, EventArgs.Empty);
+        return new AlbumGroupResult(Guid.Empty, targets.Count, unwritten);
     }
 
     /// <summary>
@@ -3389,7 +3783,7 @@ public class LibraryService : ILibraryService
     /// has none yet: the first song in album order (the cover's usual source) wins, and a song
     /// of the old key left elsewhere keeps its cover.
     /// </summary>
-    internal static void CarryAlbumKeyedFiles(IPersistenceService persistence, IReadOnlyList<AlbumGrouping.Move> moves)
+    internal static void CarryAlbumKeyedFiles(IPersistenceService persistence, IReadOnlyList<AlbumGrouping.Move> moves, IReadOnlyList<Track>? tracks = null)
     {
         static void CopyIfMissing(string from, string to)
         {
@@ -3417,6 +3811,29 @@ public class LibraryService : ILibraryService
             }
             foreach (var ext in AnimatedCoverExtensions)
                 CopyIfMissing(persistence.GetAnimatedCoverPath(move.From, move.TrackId, ext), persistence.GetAnimatedCoverPath(move.To, move.TrackId, ext));
+        }
+
+        // GitHub #287: a carried loop that no song can show any more goes, when the new key holds
+        // the same bytes. A song's own loop shows only for that song, which left the old key; an
+        // album key's loops only while a song still has the key (known when tracks are given).
+        // A loop that differs from the new key's stays.
+        static void DropCarried(string from, string to)
+        {
+            if (!AnimatedCoverLocator.SameBytes(from, to)) return;
+            try { File.Delete(from); }
+            catch { /* lingers, as before */ }
+        }
+
+        foreach (var move in moves.Where(m => m.To != Track.UnknownAlbumBucketId))
+            foreach (var ext in AnimatedCoverExtensions)
+                DropCarried(persistence.GetAnimatedCoverPath(move.From, move.TrackId, ext), persistence.GetAnimatedCoverPath(move.To, move.TrackId, ext));
+        if (tracks is null) return;
+        var live = tracks.Select(t => t.AlbumId).ToHashSet();
+        foreach (var (from, to) in pairs.Where(p => !live.Contains(p.Item1)))
+        {
+            DropCarried(persistence.GetCachedAnimatedCoverPath(from), persistence.GetCachedAnimatedCoverPath(to));
+            foreach (var ext in AnimatedCoverExtensions)
+                DropCarried(persistence.GetAnimatedCoverPath(from, null, ext), persistence.GetAnimatedCoverPath(to, null, ext));
         }
     }
 
@@ -3478,6 +3895,7 @@ public class LibraryService : ILibraryService
         target.SourceType = source.SourceType;
         target.SourceTrackId = source.SourceTrackId;
         target.SourceConnectionId = source.SourceConnectionId;
+        target.SourceAlbumId = source.SourceAlbumId;
         target.SkipWhenShuffling = source.SkipWhenShuffling;
         target.RememberPlaybackPosition = source.RememberPlaybackPosition;
         target.MediaKind = source.MediaKind;
@@ -3492,6 +3910,9 @@ public class LibraryService : ILibraryService
         target.AddedIndividually = source.AddedIndividually;
         // A song re-tagged while it waits in the Inbox stays there.
         target.IsInInbox = source.IsInInbox;
+        // Undo Grouping: a grouped file reads back as grouped (every tag save re-imports it), and
+        // keeps what it had before; one re-tagged elsewhere since does not.
+        AlbumUndo.Carry(source, target);
 
         // Analysis results are expensive to produce (a full ffmpeg decode per track) and
         // are not always round-trippable through file tags, so carry them across a
@@ -3612,6 +4033,8 @@ public class LibraryService : ILibraryService
         _mp3LengthBackfillPending = settings.MetadataSchemaVersion < Mp3LengthSchemaVersion;
         // v14 (the song's Version tag, Discord 11-19) runs after that.
         _versionBackfillPending = settings.MetadataSchemaVersion < VersionSchemaVersion;
+        // v15 (hybrid WavPack files, lossy without their correction file, #281) runs after that.
+        _wavPackHybridBackfillPending = settings.MetadataSchemaVersion < WavPackHybridSchemaVersion;
 
         // Only advance the recorded schema version when the pass actually completed.
         // Cancelling at shutdown mid-backfill and still stamping it done would leave the
@@ -3625,6 +4048,7 @@ public class LibraryService : ILibraryService
             : _genreBackfillPending ? GenreSchemaVersion - 1
             : _mp3LengthBackfillPending ? Mp3LengthSchemaVersion - 1
             : _versionBackfillPending ? VersionSchemaVersion - 1
+            : _wavPackHybridBackfillPending ? WavPackHybridSchemaVersion - 1
             : CurrentMetadataSchemaVersion;
         if (settings.MetadataSchemaVersion < stamp)
         {
@@ -3943,11 +4367,14 @@ public class LibraryService : ILibraryService
     private const int Mp3LengthSchemaVersion = 13;
     // The schema version the song-version pass stamps (Discord, coleman 11-19).
     private const int VersionSchemaVersion = 14;
+    // The schema version the hybrid WavPack pass stamps (#281 follow-up, 12-13).
+    private const int WavPackHybridSchemaVersion = 15;
     // Set by EnsureMetadataSchemaUpToDateAsync; BackgroundInit then starts the passes last.
     private bool _labelBackfillPending;
     private bool _genreBackfillPending;
     private bool _mp3LengthBackfillPending;
     private bool _versionBackfillPending;
+    private bool _wavPackHybridBackfillPending;
     // A progress line in the session log every this many files.
     private const int LabelBackfillLogInterval = 250;
 
@@ -4039,9 +4466,26 @@ public class LibraryService : ILibraryService
                 t => string.IsNullOrWhiteSpace(t.Version), _metadata.ReadVersion,
                 (t, v) => t.Version = v,
                 MarkPhoneTracks: false, Reindex: false);
-            await RunTagBackfillAsync(version);
+            if (!await RunTagBackfillAsync(version)) return;
+        }
+
+        // #281 follow-up: a hybrid WavPack file (lossy without its .wvc correction file) indexed
+        // before the scan marked it stayed "lossless" (Statistics, the Lossy songs list, the
+        // quality filter) until the file changed, as a rescan skips unchanged files. Each local
+        // .wv is read once, its first 4 KB; only hybrid ones change.
+        if (_wavPackHybridBackfillPending)
+        {
+            var hybrid = new TagBackfill("wavpackhybrid", WavPackHybridSchemaVersion, "wavpackhybrid-backfill.progress",
+                NeedsWavPackHybridCheck, path => MetadataService.IsWavPackHybrid(path) ? "1" : string.Empty,
+                (t, _) => { if (NeedsWavPackHybridCheck(t)) t.Codec = (string.IsNullOrWhiteSpace(t.Codec) ? "WavPack" : t.Codec) + MetadataService.WavPackHybridSuffix; },
+                MarkPhoneTracks: false, Reindex: true);
+            await RunTagBackfillAsync(hybrid);
         }
     }
+
+    private static bool NeedsWavPackHybridCheck(Track t) =>
+        Track.IsFilesystemPath(t.FilePath) && t.FilePath.EndsWith(".wv", StringComparison.OrdinalIgnoreCase)
+        && !(t.Codec ?? string.Empty).Contains("hybrid", StringComparison.OrdinalIgnoreCase);
 
     private static bool NeedsMp3LengthCheck(Track t) =>
         Track.IsFilesystemPath(t.FilePath) && t.FilePath.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase);
@@ -4634,17 +5078,11 @@ public class LibraryService : ILibraryService
             // The album artist is part of the album's key: carry its cached cover (and the
             // animated ones) over, as the metadata editor does when an edit re-keys an album.
             // Copied, not moved — tracks of the album that kept the old key still use it.
+            // The loop copies no song can show any more go (GitHub #287), as after a regroup.
             // Runs even when cancelled: the re-keyed tracks are no longer candidates.
-            foreach (var (trackId, from, to) in movedTracks)
-            {
-                if (to == Track.UnknownAlbumBucketId) continue;
-                CopyIfMissing(_persistence.GetArtworkPath(from), _persistence.GetArtworkPath(to));
-                foreach (var ext in new[] { ".mp4", ".webm" })
-                {
-                    CopyIfMissing(_persistence.GetAnimatedCoverPath(from, null, ext), _persistence.GetAnimatedCoverPath(to, null, ext));
-                    CopyIfMissing(_persistence.GetAnimatedCoverPath(from, trackId, ext), _persistence.GetAnimatedCoverPath(to, trackId, ext));
-                }
-            }
+            if (movedTracks.Count > 0)
+                CarryAlbumKeyedFiles(_persistence,
+                    movedTracks.Select(m => new AlbumGrouping.Move(m.TrackId, m.From, m.To)).ToList(), snapshot);
 
             // Superseded by shutdown: skip persistence like the merge-featured pass; the
             // exit flush saves the JSON, and the join stays unrecorded so the next start
@@ -4675,19 +5113,6 @@ public class LibraryService : ILibraryService
         finally
         {
             _artistJoinGate.Release();
-        }
-
-        static void CopyIfMissing(string from, string to)
-        {
-            try
-            {
-                if (File.Exists(from) && !File.Exists(to))
-                    File.Copy(from, to);
-            }
-            catch
-            {
-                // Non-fatal: the missing-artwork heal re-extracts the cover.
-            }
         }
     }
 
@@ -4774,6 +5199,15 @@ public class LibraryService : ILibraryService
     /// on modern CPUs) hurts spinning/network volumes and barely helps SSDs.
     /// Capped low by default; NOCTIS_SCAN_THREADS overrides it for A/B testing.
     /// </summary>
+    /// <summary>
+    /// Buffers for the cover pictures one pass reads (<see cref="PictureBytes"/>), dropped with the
+    /// pass: at most <see cref="PictureBufferBytes"/> held, out or kept for reuse.
+    /// </summary>
+    private static PictureBufferPool NewPictureBufferPool() => new(PictureBufferBytes);
+
+    /// <summary>Three 16 MB buffers: one per re-encode that can run at once (CoverCacheJpeg's budget).</summary>
+    internal const long PictureBufferBytes = 48L * 1024 * 1024;
+
     private static int GetScanParallelism()
     {
         var raw = Environment.GetEnvironmentVariable("NOCTIS_SCAN_THREADS");
@@ -5004,7 +5438,7 @@ public class LibraryService : ILibraryService
                         t.AlbumArtworkPath = album.ArtworkPath;
                 }
                 ApplyOwnTrackArtwork(_persistence, tracks);
-                Services.AlbumLinks.Attach(albumIndex, _albumLinks);
+                Services.AlbumLinks.Attach(albumIndex, _albumLinks, _albumSongLinks, trackIndex);
 
                 newAlbums = albums
                     .OrderBy(a => GetPrimaryArtist(a.Artist), StringComparer.OrdinalIgnoreCase)

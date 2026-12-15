@@ -29,6 +29,9 @@ public static class Net6StreamExtensions
         }
     }
 
+    public static int ReadAtLeast(this Stream stream, byte[] buffer, int minimumBytes, bool throwOnEndOfStream = true) =>
+        stream.ReadAtLeast(buffer.AsSpan(), minimumBytes, throwOnEndOfStream);
+
     public static int ReadAtLeast(this Stream stream, Span<byte> buffer, int minimumBytes, bool throwOnEndOfStream = true)
     {
         var totalRead = 0;

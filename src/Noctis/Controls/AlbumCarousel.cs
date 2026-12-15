@@ -11,6 +11,7 @@ using Avalonia.Controls.Shapes;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Noctis.Helpers;
@@ -51,6 +52,11 @@ public sealed class AlbumCarousel : Panel
     public static readonly StyledProperty<ICommand?> OpenCommandProperty =
         AvaloniaProperty.Register<AlbumCarousel, ICommand?>(nameof(OpenCommand));
 
+    /// <summary>Runs with the artist name clicked in the caption (the album tiles' artist link,
+    /// <see cref="CaptionCreditLink"/>). Unset, the artist line is plain text.</summary>
+    public static readonly StyledProperty<ICommand?> ArtistCommandProperty =
+        AvaloniaProperty.Register<AlbumCarousel, ICommand?>(nameof(ArtistCommand));
+
     /// <summary>The centred album (two-way): the host can remember it and hand it back so the
     /// row comes back where it was, e.g. after visiting the album's page.</summary>
     public static readonly StyledProperty<Album?> CenterAlbumProperty =
@@ -75,6 +81,7 @@ public sealed class AlbumCarousel : Panel
     public IEnumerable? Albums { get => GetValue(AlbumsProperty); set => SetValue(AlbumsProperty, value); }
     public AlbumCarouselStyle CaseStyle { get => GetValue(CaseStyleProperty); set => SetValue(CaseStyleProperty, value); }
     public ICommand? OpenCommand { get => GetValue(OpenCommandProperty); set => SetValue(OpenCommandProperty, value); }
+    public ICommand? ArtistCommand { get => GetValue(ArtistCommandProperty); set => SetValue(ArtistCommandProperty, value); }
     public Album? CenterAlbum { get => GetValue(CenterAlbumProperty); set => SetValue(CenterAlbumProperty, value); }
 
     /// <summary>Height kept under the cards for the caption.</summary>
@@ -110,9 +117,16 @@ public sealed class AlbumCarousel : Panel
     private double _reachRight;
     private readonly StackPanel _caption;
     private readonly TextBlock _title;
+    private readonly TextBlock _qualityTipTitle;
+    private readonly TextBlock _qualityTipInfo;
+    private readonly TextBlock _qualityTipDescription;
     private readonly Border _explicit;
     private readonly TextBlock _subtitle;
+    private readonly MarqueeTextBlock _genres;
+    private readonly TextBlock _genreDot;
     private readonly TextBlock _details;
+    private readonly DockPanel _detailsRow;
+    private readonly StackPanel _facts;
     private readonly TextBlock _qualityDot;
     private readonly StackPanel _quality;
     private readonly TextBlock _qualityText;
@@ -179,6 +193,7 @@ public sealed class AlbumCarousel : Panel
         {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Center,
+            IsHitTestVisible = false,
             Children = { _title, _explicit },
         };
         // Artist in the accent colour, like the album page's artist links.
@@ -192,28 +207,55 @@ public sealed class AlbumCarousel : Panel
             MaxLines = 1,
         };
         _subtitle.Bind(TextBlock.ForegroundProperty, _subtitle.GetResourceObservable("AccentTextExactBrush"));
+        // Each name opens its artist, as on an album tile (owner 11-27).
+        _subtitle.Bind(CaptionCreditLink.CommandProperty, this.GetObservable(ArtistCommandProperty));
         // Third row: genre · release date · tracks · length · quality badge (album page line).
+        // Discord 12-08: ten genres pushed the date, the counts and the badge off the caption (cut
+        // off by the strip's edge at a larger Interface Size). The genres take the room the rest of
+        // the row leaves and scroll in it like a long title (Settings > Cover Flow > Animate long
+        // album titles); the rest always shows whole.
+        // Half-strength through its brush (HalfStrength), not Opacity: an Opacity above the
+        // marquee's edge fade (an OpacityMask) is applied twice, and the genres drew at a quarter.
+        _genres = new MarqueeTextBlock
+        {
+            FontSize = 12, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center,
+            MaxDisplayWidth = double.PositiveInfinity, IsCoverFlow = true, IsForAlbum = true, IsHitTestVisible = false,
+        };
+        _genreDot = new TextBlock { Text = " · ", FontSize = 12, FontWeight = FontWeight.SemiBold, Opacity = 0.5, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
         _details = new TextBlock { FontSize = 12, FontWeight = FontWeight.SemiBold, Opacity = 0.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
         _qualityDot = new TextBlock { Text = " · ", FontSize = 12, FontWeight = FontWeight.SemiBold, Opacity = 0.5, VerticalAlignment = VerticalAlignment.Center };
         _qualityText = new TextBlock { FontSize = 12, FontWeight = FontWeight.SemiBold, Opacity = 0.5, VerticalAlignment = VerticalAlignment.Center };
         var waves = new Avalonia.Controls.Shapes.Path { Data = Geometry.Parse(QualityWavesPath) };
         waves[!Shape.FillProperty] = _qualityText[!TextBlock.ForegroundProperty];
+        // The album page's quality pop-up (owner 11-27: hovering "Lossless" here said nothing).
+        _qualityTipTitle = new TextBlock { FontSize = 13, FontWeight = FontWeight.SemiBold };
+        _qualityTipInfo = new TextBlock { FontSize = 12, Opacity = 0.9 };
+        _qualityTipDescription = new TextBlock { FontSize = 11, Opacity = 0.85, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
         _quality = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 4,
             VerticalAlignment = VerticalAlignment.Center,
+            Background = Brushes.Transparent, // hovered anywhere on the badge, not only on its glyphs
             Children =
             {
                 new Viewbox { Width = 15, Height = 10, Opacity = 0.5, Margin = new Thickness(0, 1, 0, 0), VerticalAlignment = VerticalAlignment.Center, Child = waves },
                 _qualityText,
             },
         };
-        var detailsRow = new StackPanel
+        ToolTip.SetTip(_quality, new StackPanel { Width = 220, Spacing = 4, Children = { _qualityTipTitle, _qualityTipInfo, _qualityTipDescription } });
+        _details.IsHitTestVisible = _qualityDot.IsHitTestVisible = false;
+        _facts = new StackPanel
         {
             Orientation = Orientation.Horizontal,
+            Children = { _genreDot, _details, _qualityDot, _quality },
+        };
+        DockPanel.SetDock(_facts, Dock.Right);
+        // Facts first so they keep their width; the genres fill what is left (no more than they need).
+        _detailsRow = new DockPanel
+        {
             HorizontalAlignment = HorizontalAlignment.Center,
-            Children = { _details, _qualityDot, _quality },
+            Children = { _facts, _genres },
         };
         _counter = new TextBlock
         {
@@ -221,12 +263,14 @@ public sealed class AlbumCarousel : Panel
             Opacity = 0.35,
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 4, 0, 0),
+            IsHitTestVisible = false,
         };
+        // Only the artist names and the quality badge take the pointer; the rest of the caption
+        // stays part of the row (a drag started on the title still turns the carousel).
         _caption = new StackPanel
         {
             Spacing = 2,
-            IsHitTestVisible = false,
-            Children = { titleRow, _subtitle, detailsRow, _counter },
+            Children = { titleRow, _subtitle, _detailsRow, _counter },
         };
         Children.Add(_glow);
         Children.Add(_cardLayer);
@@ -247,6 +291,10 @@ public sealed class AlbumCarousel : Panel
     internal IReadOnlyDictionary<int, AlbumCarouselCard> RealizedCards => _realized;
 
     internal string CaptionTitle => _title.Text ?? "";
+    internal TextBlock CaptionArtist => _subtitle;
+    internal Control CaptionQuality => _quality;
+    internal MarqueeTextBlock CaptionGenres => _genres;
+    internal TextBlock CaptionFacts => _details;
 
     /// <summary>Albums wearing their own style (GitHub #233). Filled from settings while the
     /// carousel is on screen; tests set it directly.</summary>
@@ -317,7 +365,9 @@ public sealed class AlbumCarousel : Panel
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == AlbumsProperty)
+        if (change.Property == Avalonia.Controls.Documents.TextElement.ForegroundProperty)
+            _genres.Foreground = HalfStrength(change.NewValue as IBrush);
+        else if (change.Property == AlbumsProperty)
         {
             if (_observed != null) _observed.CollectionChanged -= OnItemsChanged;
             _observed = change.NewValue as INotifyCollectionChanged;
@@ -377,6 +427,21 @@ public sealed class AlbumCarousel : Panel
     }
 
     private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e) => ReloadItems();
+
+    /// <summary>The cards still hold the list as it is now (same albums, same order).</summary>
+    private bool ShowsAlbums()
+    {
+        var now = Albums switch
+        {
+            null => (IReadOnlyList<Album>)Array.Empty<Album>(),
+            IReadOnlyList<Album> list => list,
+            _ => Albums.OfType<Album>().ToList(),
+        };
+        if (now.Count != _items.Count) return false;
+        for (var i = 0; i < now.Count; i++)
+            if (!ReferenceEquals(now[i], _items[i])) return false;
+        return true;
+    }
 
     /// <summary>Re-reads the list, keeping the centred album centred when it is still there
     /// (a search, a re-sort or an artist page filling in batches must not throw the row back
@@ -442,23 +507,47 @@ public sealed class AlbumCarousel : Panel
 
     protected override Size MeasureOverride(Size availableSize)
     {
-        _caption.Measure(new Size(double.IsInfinity(availableSize.Width) ? 600 : availableSize.Width, CaptionHeight));
-        _cardLayer.Measure(Size.Infinity);
         var w = double.IsInfinity(availableSize.Width) ? 800 : availableSize.Width;
         var h = double.IsInfinity(availableSize.Height) ? 480 : availableSize.Height;
+        // The genres · facts line is held to the caption's width (Discord 12-08): measured at the
+        // whole strip's width, a long line asked for more than the caption has, and the caption's
+        // stack then laid it out that wide, past the strip's clipped edge. Title and artist keep
+        // measuring as before.
+        _facts.Measure(Size.Infinity);
+        _detailsRow.MaxWidth = CaptionWidth(new Size(w, h), CoverSizeFor(new Size(w, h)));
+        _caption.Measure(new Size(double.IsInfinity(availableSize.Width) ? 600 : availableSize.Width, CaptionHeight));
+        _cardLayer.Measure(Size.Infinity);
         return new Size(w, h);
+    }
+
+    /// <summary>The centred card takes ~70% of the strip's height (reflection included) and at
+    /// most ~38% of its width, so a few covers always show on each side.</summary>
+    private double CoverSizeFor(Size size)
+    {
+        var cardArea = Math.Max(0, size.Height - CaptionHeight);
+        var factor = AlbumCarouselCard.SizeFactor(CaseStyle);
+        var reflection = AlbumCarouselCard.ReflectionFactor(CaseStyle);
+        var byHeight = cardArea * 0.72 / (factor.Height + reflection);
+        var byWidth = size.Width * 0.38 / factor.Width;
+        return Math.Clamp(Math.Min(byHeight, byWidth), 90, 460);
+    }
+
+    /// <summary>Room the genres get at least beside the facts, when the strip has it: the
+    /// caption widens that far rather than leave a long date line no room for any genre.</summary>
+    private const double MinGenreRoom = 96;
+
+    private double CaptionWidth(Size size, double cover)
+    {
+        var width = Math.Max(240, AlbumCarouselCard.SizeFactor(CaseStyle).Width * cover * 1.6);
+        if (_genres.IsVisible) width = Math.Max(width, _facts.DesiredSize.Width + MinGenreRoom);
+        return Math.Max(0, Math.Min(size.Width - 32, width));
     }
 
     protected override Size ArrangeOverride(Size finalSize)
     {
         var cardArea = Math.Max(0, finalSize.Height - CaptionHeight);
         var factor = AlbumCarouselCard.SizeFactor(CaseStyle);
-        var reflection = AlbumCarouselCard.ReflectionFactor(CaseStyle);
-        // The centred card takes ~70% of the strip's height (reflection included) and at
-        // most ~38% of its width, so a few covers always show on each side.
-        var byHeight = cardArea * 0.72 / (factor.Height + reflection);
-        var byWidth = finalSize.Width * 0.38 / factor.Width;
-        var cover = Math.Clamp(Math.Min(byHeight, byWidth), 90, 460);
+        var cover = CoverSizeFor(finalSize);
         if (Math.Abs(cover - _coverSize) > 0.5) _coverSize = cover;
         // Reaching to the window edges (#244), the row shows as far as the farther edge.
         var reach = Math.Max(_reachLeft, _reachRight);
@@ -466,8 +555,8 @@ public sealed class AlbumCarousel : Panel
 
         _cardLayer.Arrange(new Rect(0, 0, finalSize.Width, cardArea));
         _glow.Arrange(new Rect(0, 0, finalSize.Width, cardArea));
-        var captionWidth = Math.Min(finalSize.Width - 32, Math.Max(240, factor.Width * _coverSize * 1.6));
-        _caption.Arrange(new Rect((finalSize.Width - captionWidth) / 2, cardArea, Math.Max(0, captionWidth), CaptionHeight));
+        var captionWidth = CaptionWidth(finalSize, _coverSize);
+        _caption.Arrange(new Rect((finalSize.Width - captionWidth) / 2, cardArea, captionWidth, CaptionHeight));
         Refresh();
         return finalSize;
     }
@@ -609,7 +698,22 @@ public sealed class AlbumCarousel : Panel
         _glow.IsVisible = true;
         // Fully lit on an album, half way down between two (no glow on side albums).
         _glow.Opacity = 1 - 0.5 * Math.Sin(Math.PI * t);
-        _glow.Set(rect, color);
+        // The strip clips to its own height (and width, or the window's with #244's reach):
+        // an ellipse reaching past that ended on a hard line along the clip (Discord: a cut
+        // above the centred cover on the artist page). Squeezed to fit, it fades out to
+        // nothing on every side; the centre stays on the card.
+        var visible = new Rect(-_reachLeft, 0, size.Width + _reachLeft + _reachRight, size.Height + CaptionHeight);
+        _glow.Set(FitGlow(rect, visible), color);
+    }
+
+    /// <summary><paramref name="glow"/> shrunk about its centre (each axis on its own) until it
+    /// lies inside <paramref name="visible"/>.</summary>
+    internal static Rect FitGlow(Rect glow, Rect visible)
+    {
+        var c = glow.Center;
+        var rx = Math.Max(0, Math.Min(glow.Width / 2, Math.Min(c.X - visible.Left, visible.Right - c.X)));
+        var ry = Math.Max(0, Math.Min(glow.Height / 2, Math.Min(c.Y - visible.Top, visible.Bottom - c.Y)));
+        return new Rect(c.X - rx, c.Y - ry, rx * 2, ry * 2);
     }
 
     /// <summary>The centred cover's colour for the glow: the vibrant colour "Accent follows
@@ -737,6 +841,14 @@ public sealed class AlbumCarousel : Panel
         return ((Rotate3DTransform)group.Children[0], (ScaleTransform)group.Children[1], (TranslateTransform)group.Children[2]);
     }
 
+    /// <summary>The caption is written once per front card (_captionIndex); a language switch
+    /// writes the same card's again.</summary>
+    private void OnCultureChanged(object? sender, EventArgs e)
+    {
+        _captionIndex = -2;
+        UpdateCaption();
+    }
+
     private void UpdateCaption()
     {
         var index = _items.Count == 0 ? -1 : Math.Clamp((int)Math.Round(_position), 0, _items.Count - 1);
@@ -745,20 +857,30 @@ public sealed class AlbumCarousel : Panel
         if (index < 0)
         {
             _title.Text = _subtitle.Text = _details.Text = _counter.Text = string.Empty;
-            _explicit.IsVisible = _qualityDot.IsVisible = _quality.IsVisible = false;
+            _genres.Text = string.Empty;
+            _explicit.IsVisible = _qualityDot.IsVisible = _quality.IsVisible = _genres.IsVisible = _genreDot.IsVisible = false;
             return;
         }
         var album = _items[index];
         _title.Text = album.Name;
         _explicit.IsVisible = album.IsExplicit;
         _subtitle.Text = album.ArtistDisplay;
+        CaptionCreditLink.SetCredit(_subtitle, album.ArtistDisplay);
+        var genres = album.GenreDisplay;
+        _genres.Text = genres;
+        _genres.IsVisible = genres.Length > 0;
         _details.Text = (string)MetadataLine.Convert(
-            new object?[] { album.GenreDisplay, album.ReleaseDateFormatted, album.TrackCountText, album.HeaderDurationFormatted },
+            new object?[] { album.FormatReleaseDate(Noctis.Localization.Loc.Instance.Culture, shortMonth: false), album.TrackCountText, album.HeaderDurationFormatted },
             typeof(string), null, System.Globalization.CultureInfo.CurrentCulture);
+        _genreDot.IsVisible = _genres.IsVisible && !string.IsNullOrEmpty(_details.Text);
         var badge = album.AudioQualityBadge;
         _qualityText.Text = badge;
+        _qualityTipTitle.Text = album.AudioQualityHoverTitle;
+        _qualityTipTitle.IsVisible = _qualityTipTitle.Text.Length > 0;
+        _qualityTipInfo.Text = album.AudioQualityDetailedInfo;
+        _qualityTipDescription.Text = album.AudioQualityDescription;
         _quality.IsVisible = !string.IsNullOrEmpty(badge);
-        _qualityDot.IsVisible = _quality.IsVisible && !string.IsNullOrEmpty(_details.Text);
+        _qualityDot.IsVisible = _quality.IsVisible && (!string.IsNullOrEmpty(_details.Text) || _genres.IsVisible);
         _counter.Text = Loc.T("AlbumCarousel.Counter", index + 1, _items.Count);
     }
 
@@ -927,10 +1049,26 @@ public sealed class AlbumCarousel : Panel
         return null;
     }
 
+    /// <summary>The caption's text colour at the 0.5 the rest of its third row wears as Opacity.</summary>
+    private static IBrush? HalfStrength(IBrush? brush) => brush is ISolidColorBrush solid
+        ? new ImmutableSolidColorBrush(solid.Color, solid.Opacity * 0.5)
+        : brush;
+
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        _genres.Foreground = HalfStrength(GetValue(Avalonia.Controls.Documents.TextElement.ForegroundProperty));
+        // Back on screen: watch the list again, and catch up with what changed while away.
+        if (_observed != null)
+        {
+            _observed.CollectionChanged -= OnItemsChanged;
+            _observed.CollectionChanged += OnItemsChanged;
+            if (!ShowsAlbums()) ReloadItems();
+        }
         AlbumCarouselStyleOverrides.Changed += OnStylePrefsChanged;
+        // The caption under the front cover is text set here, not bindings: a language switch
+        // writes it again (it waited for the next card change).
+        Noctis.Localization.Loc.Instance.CultureChanged += OnCultureChanged;
         OnStylePrefsChanged(null, EventArgs.Empty);
         if (IsVisible) FocusSoon();
         _bleed.Attach();
@@ -939,7 +1077,12 @@ public sealed class AlbumCarousel : Panel
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnDetachedFromVisualTree(e);
+        // Off screen the list is not watched: its owner (an artist page's view model, kept for
+        // Back) held this carousel, and with it the whole page it sat in, through the handler
+        // (12-01: an artist page's view lived on after the page was left, ~6 MB).
+        if (_observed != null) _observed.CollectionChanged -= OnItemsChanged;
         AlbumCarouselStyleOverrides.Changed -= OnStylePrefsChanged;
+        Noctis.Localization.Loc.Instance.CultureChanged -= OnCultureChanged;
         _bleed.Detach();
         ClearValue(ClipProperty);
         _reachLeft = _reachRight = 0;

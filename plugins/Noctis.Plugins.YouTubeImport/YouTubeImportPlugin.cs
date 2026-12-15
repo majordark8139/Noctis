@@ -15,7 +15,7 @@ public sealed class YouTubeImportPlugin : INoctisPlugin, IPluginViewProvider
 {
     public const string Id = "dev.noctis.plugins.youtubeimport";
     public const string DisplayName = "Add from YouTube";
-    public const string Version = "1.0.2";
+    public const string Version = "1.0.5";
     public const string About = "Save audio from a YouTube link to your library.";
     /// <summary>plugin.json setting: a yt-dlp of the user's own (never replaced).</summary>
     public const string CustomYtDlpSetting = "ytDlpPath";
@@ -27,6 +27,8 @@ public sealed class YouTubeImportPlugin : INoctisPlugin, IPluginViewProvider
     private YtDlpTool? _tool;
     private YouTubeImporter? _importer;
     private ImportState? _state;
+    /// <summary>The last window's model: kept while its "Download all" runs (see <see cref="CreateView"/>).</summary>
+    private YouTubeImportViewModel? _lastViewModel;
 
     public PluginInfo Info { get; } = new(Id, DisplayName, Version, "Noctis", About);
 
@@ -34,6 +36,10 @@ public sealed class YouTubeImportPlugin : INoctisPlugin, IPluginViewProvider
 
     /// <summary>API 1.5: the view's column is 760 wide at most (plus its margins), so no wider window.</summary>
     public Size? PreferredWindowSize => new Size(840, 680);
+
+    /// <summary>Below this the results and the recent list ran up over the search row (the
+    /// default minimum, 480 x 360, is smaller than the header, a result and the footer).</summary>
+    public Size? MinWindowSize => new Size(560, 600);
 
     /// <summary>Tests: swaps the importer (and its yt-dlp) the window uses.</summary>
     internal IYouTubeImporter? ImporterOverride { get; set; }
@@ -90,7 +96,14 @@ public sealed class YouTubeImportPlugin : INoctisPlugin, IPluginViewProvider
     {
         if (_host is null || _http is null || _state is null || _importer is null || _lifetime is null)
             throw new InvalidOperationException("Add from YouTube is not running.");
-        var vm = new YouTubeImportViewModel(ImporterOverride ?? _importer, _http, _state, _lifetime.Token);
+        var host = _host;
+        // "Download all" outlives its window (the songs keep landing in the library): the next
+        // window shows that same run, with its progress and Stop, instead of an empty page.
+        var vm = _lastViewModel is { IsDownloadingAll: true } running
+            ? running
+            : new YouTubeImportViewModel(ImporterOverride ?? _importer, _http, _state, _lifetime.Token,
+                showAlbum: albumId => host.ShowAlbum(albumId), showTrack: trackId => host.ShowTrack(trackId));
+        _lastViewModel = vm;
         return new YouTubeImportView(vm);
     }
 
@@ -107,6 +120,7 @@ public sealed class YouTubeImportPlugin : INoctisPlugin, IPluginViewProvider
         _tool = null;
         _importer = null;
         _state = null;
+        _lastViewModel = null;
         _host = null;
     }
 }

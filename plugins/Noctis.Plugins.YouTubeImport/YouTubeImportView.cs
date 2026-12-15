@@ -1,4 +1,6 @@
 using Avalonia;
+using Avalonia.Animation;
+using Avalonia.Animation.Easings;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
@@ -9,6 +11,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
+using Avalonia.Media.Transformation;
 using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 
@@ -32,13 +35,22 @@ public sealed class YouTubeImportView : UserControl
         EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
         GradientStops = { new GradientStop(Color.FromRgb(0xFF, 0x7A, 0x6B), 0), new GradientStop(Color.FromRgb(0xF0, 0x44, 0x4E), 1) },
     };
+    // A grey that shows on both themes: the white tint the thumbnail box and the loading bones had
+    // vanished on the light page.
+    internal static readonly IBrush PlaceholderBrush = new SolidColorBrush(Color.FromArgb(0x24, 0x80, 0x80, 0x80));
     private static readonly IBrush FailedBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x8A, 0x80));
     // Drawn in its own 22 px box (Stretch.None): Uniform drew the 17 px-wide triangle at the
     // box's left edge. The box centre is 11; the triangle's is 12.2, 7% of its width to the
     // right, because a play triangle centred by its box looks left-heavy.
     private static readonly Geometry PlayGlyph = Geometry.Parse("M 3.56,0 L 20.84,11 L 3.56,22 Z");
     private static readonly Geometry SearchGlyph = Geometry.Parse("M 10.5,3 A 7.5,7.5 0 1 0 15.6,16.1 L 20.3,20.8 L 21.7,19.4 L 17,14.7 A 7.5,7.5 0 0 0 10.5,3 Z M 10.5,5 A 5.5,5.5 0 1 1 10.5,16 A 5.5,5.5 0 1 1 10.5,5 Z");
+    // The tick's ink is 16 x 11.9 (of a 24 box). In a 13 x 13 box with Stretch.Uniform it was drawn
+    // 13 x 9.7 at the box's top (Avalonia's Uniform scales the geometry's bounds and places them
+    // at the top-left, as with PlayGlyph above), so it sat 1.7 px above the "In your library" text
+    // it is centred with (owner 11-27). Only a width now: the box is the ink, and centring the box
+    // centres the tick.
     private static readonly Geometry CheckGlyph = Geometry.Parse("M 4,12.5 L 9.5,18 L 20,7.5 L 18.6,6.1 L 9.5,15.2 L 5.4,11.1 Z");
+    internal const double CheckWidth = 13;
 
     public YouTubeImportViewModel ViewModel { get; }
 
@@ -46,6 +58,20 @@ public sealed class YouTubeImportView : UserControl
     internal ComboBox FormatBox { get; }
     internal ItemsControl ResultsList { get; }
     internal ItemsControl RecentList { get; }
+    /// <summary>The strip above the rows: a playlist's name with Download all / Stop, or "Show playlist".</summary>
+    internal Control PlaylistBar { get; }
+
+    /// <summary>The least height the rows keep (setup, hint, results).</summary>
+    internal const double BodyMinHeight = 180;
+    /// <summary>The recent list's own most, and the least worth showing (under it the section goes).</summary>
+    internal const double RecentMaxHeight = 150;
+    internal const double RecentMinHeight = 40;
+    private readonly Grid _root;
+    private readonly Control _header;
+    private readonly Control _footer;
+    private readonly ScrollViewer _recentScroll;
+    /// <summary>The recent section's holder: hidden when the window has no room for it (<see cref="FitRecent"/>).</summary>
+    internal Control RecentHost { get; }
 
     public YouTubeImportView(YouTubeImportViewModel vm)
     {
@@ -111,15 +137,23 @@ public sealed class YouTubeImportView : UserControl
         Grid.SetColumn(FormatBox, 2);
         searchRow.Children.Add(FormatBox);
 
-        var header = new StackPanel { Spacing = 16, Margin = new Thickness(0, 0, 0, 14), Children = { headerGrid, searchRow } };
+        PlaylistBar = BuildPlaylistBar(vm);
+        var header = new StackPanel { Spacing = 16, Margin = new Thickness(0, 0, 0, 14), Children = { headerGrid, searchRow, PlaylistBar } };
 
         // ── Body: setup, skeleton, empty hint, results. ──
-        ResultsList = new ItemsControl { Name = "ResultsList", ItemTemplate = new FuncDataTemplate<YouTubeImportViewModel.ResultRow>((_, _) => BuildRow(), supportsRecycling: false) };
+        // Only the rows on screen are built: a playlist has hundreds, and each row is some 30 controls.
+        ResultsList = new ItemsControl
+        {
+            Name = "ResultsList",
+            ItemTemplate = new FuncDataTemplate<YouTubeImportViewModel.ResultRow>((_, _) => BuildRow(), supportsRecycling: false),
+            ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
+        };
         ResultsList.Bind(ItemsControl.ItemsSourceProperty, new Binding(nameof(vm.Results)));
         var results = new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, Content = ResultsList, Padding = new Thickness(0, 0, 12, 0) };
         results.Bind(IsVisibleProperty, new Binding(nameof(vm.ShowResults)));
 
-        var body = new Panel { MinHeight = 220, Children = { BuildSetup(vm), BuildSkeleton(vm), BuildEmpty(vm), results } };
+        // Clipped: when the window is too short for everything, the rows never draw over what is beside them.
+        var body = new Panel { MinHeight = BodyMinHeight, ClipToBounds = true, Children = { BuildSetup(vm), BuildSkeleton(vm), BuildEmpty(vm), results } };
 
         // ── Recent downloads. ──
         RecentList = new ItemsControl { Name = "RecentList", ItemTemplate = new FuncDataTemplate<RecentDownload>((_, _) => BuildRecentRow(), supportsRecycling: false) };
@@ -130,12 +164,16 @@ public sealed class YouTubeImportView : UserControl
         DockPanel.SetDock(clear, Dock.Right);
         recentHeader.Children.Add(clear);
         recentHeader.Children.Add(new TextBlock { Text = "Recent downloads", FontSize = 13, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center });
-        var recent = new StackPanel
+        // Titles trim to the window: never a sideways scroll (the app's ScrollViewer default is Auto).
+        _recentScroll = new ScrollViewer { MaxHeight = RecentMaxHeight, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, Content = RecentList, Padding = new Thickness(0, 0, 12, 0) };
+        var recentSection = new StackPanel
         {
             Margin = new Thickness(0, 12, 0, 0),
-            Children = { recentHeader, new ScrollViewer { MaxHeight = 150, Content = RecentList, Padding = new Thickness(0, 0, 12, 0) } },
+            Children = { recentHeader, _recentScroll },
         };
-        recent.Bind(IsVisibleProperty, new Binding(nameof(vm.HasRecent)));
+        recentSection.Bind(IsVisibleProperty, new Binding(nameof(vm.ShowRecent)));
+        var recent = new Panel { Name = "RecentHost", Children = { recentSection } };
+        RecentHost = recent;
 
         // ── Footer: status, then the yt-dlp version note (and Update for a copy it may not replace). ──
         var status = new TextBlock { FontSize = 12.5, Opacity = 0.6, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -172,6 +210,12 @@ public sealed class YouTubeImportView : UserControl
         Grid.SetRow(footer, 3);
         root.Children.Add(footer);
         Content = root;
+        _root = root;
+        _header = header;
+        _footer = footer;
+        root.SizeChanged += (_, _) => FitRecent();
+        header.SizeChanged += (_, _) => FitRecent();
+        footer.SizeChanged += (_, _) => FitRecent();
 
         ActualThemeVariantChanged += (_, _) => ApplyBackground();
     }
@@ -179,6 +223,7 @@ public sealed class YouTubeImportView : UserControl
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        ViewModel.Attach();
         ApplyBackground();
     }
 
@@ -205,6 +250,24 @@ public sealed class YouTubeImportView : UserControl
             return;
         }
         base.OnKeyDown(e);
+    }
+
+    /// <summary>
+    /// Gives the recent list the room the rows leave. The rows keep <see cref="BodyMinHeight"/>;
+    /// the list gets up to <see cref="RecentMaxHeight"/> of what is over, and with less than
+    /// <see cref="RecentMinHeight"/> the whole section steps aside. Before, the list always took
+    /// its 150 and, in a short window (the plugin's page in Settings), the rows' minimum was
+    /// pushed out over the search row above and the list below (seen 12-13: a row lay over Stop).
+    /// </summary>
+    private void FitRecent()
+    {
+        if (_root.Bounds.Height <= 0) return;
+        const double chrome = 44;   // the section's top margin (12) and its header row with Clear
+        var free = _root.Bounds.Height - _header.Bounds.Height - _footer.Bounds.Height - BodyMinHeight - chrome;
+        var max = Math.Clamp(free, 0, RecentMaxHeight);
+        var show = max >= RecentMinHeight;
+        if (show && Math.Abs(_recentScroll.MaxHeight - max) > 0.5) _recentScroll.MaxHeight = max;
+        if (RecentHost.IsVisible != show) RecentHost.IsVisible = show;
     }
 
     /// <summary>The plugin window is dark whatever the theme: paint Noctis's page colour so text stays readable in light mode.</summary>
@@ -257,6 +320,52 @@ public sealed class YouTubeImportView : UserControl
         return b;
     }
 
+    /// <summary>
+    /// The strip between the search row and the rows. For a playlist: its name, how many songs,
+    /// and Download all; while that runs, "Downloading 3 of 27" and Stop. For a song pasted from
+    /// a playlist link: "This song is in a playlist." and Show playlist.
+    /// </summary>
+    private static Control BuildPlaylistBar(YouTubeImportViewModel vm)
+    {
+        var name = new TextBlock { Name = "PlaylistName", FontSize = 13.5, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        name.Bind(TextBlock.TextProperty, new Binding(nameof(vm.PlaylistTitle)));
+        name.Bind(ToolTip.TipProperty, new Binding(nameof(vm.PlaylistTitle)));
+        var count = new TextBlock { Name = "PlaylistCount", FontSize = 12, Opacity = 0.6, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        count.Bind(TextBlock.TextProperty, new Binding(nameof(vm.PlaylistCountText)));
+        var playlistText = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { name, count } };
+        playlistText.Bind(IsVisibleProperty, new Binding(nameof(vm.IsPlaylist)));
+
+        var offerText = new TextBlock { Text = "This song is in a playlist.", FontSize = 12.5, Opacity = 0.7, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        offerText.Bind(IsVisibleProperty, new Binding(nameof(vm.HasPlaylistOffer)));
+
+        var downloadAll = new Button { Name = "DownloadAllButton", Content = "Download all", MinHeight = 34, Padding = new Thickness(16, 0), FontSize = 12.5, VerticalContentAlignment = VerticalAlignment.Center, Command = vm.DownloadAllCommand };
+        downloadAll.Classes.Add("pill-primary");
+        downloadAll.Bind(IsVisibleProperty, new Binding(nameof(vm.ShowDownloadAll)));
+        ToolTip.SetTip(downloadAll, "Download every song of this playlist that is not in your library yet");
+        AutomationName(downloadAll, "Download all");
+
+        var batch = new TextBlock { Name = "BatchText", FontSize = 12.5, Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center, FontFeatures = new FontFeatureCollection { FontFeature.Parse("+tnum") } };
+        batch.Bind(TextBlock.TextProperty, new Binding(nameof(vm.BatchText)));
+        var stop = new Button { Name = "StopAllButton", Content = "Stop", MinHeight = 34, Padding = new Thickness(16, 0), FontSize = 12.5, VerticalContentAlignment = VerticalAlignment.Center, Command = vm.StopAllCommand };
+        stop.Classes.Add("pill-secondary");
+        AutomationName(stop, "Stop downloading");
+        var running = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, VerticalAlignment = VerticalAlignment.Center, Children = { batch, stop } };
+        running.Bind(IsVisibleProperty, new Binding(nameof(vm.IsDownloadingAll)));
+
+        var showPlaylist = new Button { Name = "ShowPlaylistButton", Content = "Show playlist", MinHeight = 34, Padding = new Thickness(16, 0), FontSize = 12.5, VerticalContentAlignment = VerticalAlignment.Center, Command = vm.ShowPlaylistCommand };
+        showPlaylist.Classes.Add("pill-secondary");
+        showPlaylist.Bind(IsVisibleProperty, new Binding(nameof(vm.HasPlaylistOffer)));
+        AutomationName(showPlaylist, "Show playlist");
+
+        var buttons = new Panel { Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Children = { downloadAll, running, showPlaylist } };
+        var bar = new DockPanel { Name = "PlaylistBar", LastChildFill = true, MinHeight = 38 };
+        DockPanel.SetDock(buttons, Dock.Right);
+        bar.Children.Add(buttons);
+        bar.Children.Add(new Panel { Children = { playlistText, offerText } });
+        bar.Bind(IsVisibleProperty, new Binding(nameof(vm.ShowPlaylistBar)));
+        return bar;
+    }
+
     private static Control BuildSetup(YouTubeImportViewModel vm)
     {
         var install = new Button { Name = "InstallButton", MinWidth = 160, Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Center, Command = vm.InstallToolCommand };
@@ -266,8 +375,11 @@ public sealed class YouTubeImportView : UserControl
         install.Content = label;
         install.Bind(IsEnabledProperty, new Binding("!" + nameof(vm.IsInstallingTool)));
         AutomationName(install, "Install yt-dlp");
-        var bar = new ProgressBar { Width = 160, Height = 4, MinHeight = 0, MinWidth = 0, Minimum = 0, Maximum = 1, HorizontalAlignment = HorizontalAlignment.Center };
-        bar.Bind(RangeBase.ValueProperty, new Binding(nameof(vm.InstallProgress)));
+        var bar = PillBar();
+        bar.Width = 160;
+        bar.HorizontalAlignment = HorizontalAlignment.Center;
+        bar.Bind(PillProgressBar.ValueProperty, new Binding(nameof(vm.InstallProgress)));
+        bar.Bind(PillProgressBar.IsIndeterminateProperty, new Binding(nameof(vm.InstallProgress)) { Converter = new FuncValueConverter<double, bool>(p => p <= 0) });
         bar.Bind(IsVisibleProperty, new Binding(nameof(vm.IsInstallingTool)));
         var panel = new StackPanel
         {
@@ -308,7 +420,7 @@ public sealed class YouTubeImportView : UserControl
         static Border Bone(double width, double height, double radius = -1) => new()
         {
             Width = width, Height = height, CornerRadius = new CornerRadius(radius < 0 ? height / 2 : radius),
-            HorizontalAlignment = HorizontalAlignment.Left, Background = new SolidColorBrush(Color.FromArgb(0x17, 0xFF, 0xFF, 0xFF)),
+            HorizontalAlignment = HorizontalAlignment.Left, Background = PlaceholderBrush,
         };
     }
 
@@ -316,50 +428,117 @@ public sealed class YouTubeImportView : UserControl
     {
         var text = new TextBlock
         {
-            Text = "Find a song, then download it into your library.", FontSize = 12.5, Opacity = 0.5, MaxWidth = 320,
+            Text = "Find a song or paste a playlist link, then download it into your library.", FontSize = 12.5, Opacity = 0.5, MaxWidth = 320,
             TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         };
         text.Bind(IsVisibleProperty, new Binding(nameof(vm.ShowEmpty)));
         return text;
     }
 
-    /// <summary>One result card: thumbnail, title, channel · duration, Download (or progress / done) on the right.</summary>
+    /// <summary>The card's third line (the bar and its stage, or the error): always laid out, so a card
+    /// is the same height idle, downloading, failed and done (owner 11-27: it jumped when the bar
+    /// came and went). Two lines of the error fit.</summary>
+    internal const double StatusLineHeight = 30;
+    private const double StatusLineGap = 6;
+    /// <summary>Idle and done, the title and artist sit this far down: centred on the cover, with
+    /// the empty third line below them. They glide up when the line is used.</summary>
+    internal const double HeadDrop = (StatusLineHeight + StatusLineGap) / 2;
+    internal const double BarHeight = 6;
+    private static readonly TimeSpan FadeTime = TimeSpan.FromMilliseconds(180);
+    private static readonly TimeSpan GlideTime = TimeSpan.FromMilliseconds(240);
+    /// <summary>Widest text beside the tick; the done side keeps this width, so nothing beside it moves.</summary>
+    internal const string LongestDoneText = "Already in your library";
+
+    /// <summary>The pill bar (Noctis's SmoothProgressBar look): grey track that shows on both
+    /// themes, accent fill.</summary>
+    private static PillProgressBar PillBar()
+    {
+        var bar = new PillProgressBar { Height = BarHeight, TrackBrush = PlaceholderBrush };
+        bar.Bind(PillProgressBar.FillBrushProperty, bar.GetResourceObservable("AccentColorBrush"));
+        return bar;
+    }
+
+    private static Binding Shown(string property) => new Binding(property) { Converter = new FuncValueConverter<bool, double>(on => on ? 1 : 0) };
+
+    /// <summary>
+    /// One result card: thumbnail, title, channel · duration, then the third line (bar and stage, or
+    /// the error); on the right Download, the percent, or the tick with "In your library" and Show.
+    /// Every state is laid out all the time and only fades (and the title glides), so the card keeps
+    /// its height and the title its width from Download to done.
+    /// </summary>
     private static Control BuildRow()
     {
         var thumb = new Image { Stretch = Stretch.UniformToFill };
         thumb.Bind(Image.SourceProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Thumbnail)));
-        var art = new Border { Width = 56, Height = 56, CornerRadius = new CornerRadius(12), ClipToBounds = true, Background = new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)), Child = thumb, VerticalAlignment = VerticalAlignment.Center };
+        var art = new Border { Width = 56, Height = 56, CornerRadius = new CornerRadius(12), ClipToBounds = true, Background = PlaceholderBrush, Child = thumb, VerticalAlignment = VerticalAlignment.Center };
 
         var title = new TextBlock { FontSize = 13.5, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
         title.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Title)));
         title.Bind(ToolTip.TipProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Title)));
         var subtitle = new TextBlock { FontSize = 11.5, Opacity = 0.6, TextTrimming = TextTrimming.CharacterEllipsis };
         subtitle.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Subtitle)));
-        var bar = new ProgressBar { Height = 4, MinHeight = 0, MinWidth = 0, Minimum = 0, Maximum = 1 };
-        bar.Bind(RangeBase.ValueProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Progress)));
-        var stage = new TextBlock { FontSize = 11, Opacity = 0.55, TextTrimming = TextTrimming.CharacterEllipsis };
-        stage.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.StatusText)));
-        var busy = new StackPanel { Spacing = 4, Margin = new Thickness(0, 4, 0, 0), Children = { bar, stage } };
-        busy.Bind(IsVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.IsBusy)));
-        var failed = new TextBlock { Foreground = FailedBrush, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
-        failed.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.StatusText)));
-        failed.Bind(IsVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Failed)));
-        var text = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center, Children = { title, subtitle, busy, failed } };
+        var head = new StackPanel { Name = "RowHead", Spacing = 3, Children = { title, subtitle } };
+        head.Bind(RenderTransformProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.HasStatusLine))
+        {
+            Converter = new FuncValueConverter<bool, ITransform>(used => TransformOperations.Parse(used ? "translateY(0px)" : $"translateY({HeadDrop.ToString(System.Globalization.CultureInfo.InvariantCulture)}px)")),
+        });
 
+        // Third line: the bar (sweeping until there is a number) and the stage, or the error.
+        var bar = PillBar();
+        bar.Name = "RowBar";
+        bar.Bind(PillProgressBar.ValueProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.Progress)));
+        bar.Bind(PillProgressBar.IsIndeterminateProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.IsIndeterminate)));
+        var stage = new TextBlock { FontSize = 11, Opacity = 0.55, TextTrimming = TextTrimming.CharacterEllipsis };
+        stage.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.BusyText)));
+        var busy = new StackPanel { Spacing = 5, Children = { bar, stage } };
+        busy.Bind(OpacityProperty, Shown(nameof(YouTubeImportViewModel.ResultRow.IsBusy)));
+        var failed = new TextBlock { Foreground = FailedBrush, FontSize = 11, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
+        failed.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.FailedText)));
+        failed.Bind(OpacityProperty, Shown(nameof(YouTubeImportViewModel.ResultRow.Failed)));
+        var statusLine = new Panel { Name = "RowStatusLine", Height = StatusLineHeight, Margin = new Thickness(0, StatusLineGap, 0, 0), Children = { busy, failed } };
+        var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { head, statusLine } };
+
+        // Right side: Download, the percent, or done; all laid out, one shown (cross-fade).
         var download = new Button { Content = "Download", MinHeight = 34, Padding = new Thickness(16, 0), FontSize = 12.5, VerticalContentAlignment = VerticalAlignment.Center };
         download.Classes.Add("pill-secondary");
         download.Bind(Button.CommandProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.DownloadCommand)));
-        download.Bind(IsVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.ShowDownload)));
-        var percent = new TextBlock { FontSize = 12.5, FontWeight = FontWeight.SemiBold, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-        percent.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.ProgressText)));
-        percent.Bind(IsVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.IsBusy)));
-        var check = new Avalonia.Controls.Shapes.Path { Data = CheckGlyph, Width = 13, Height = 13, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center };
+        download.Bind(KeyboardNavigation.IsTabStopProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.ShowDownload)));
+        // The buttons fade in a holder: their pill style has transitions of its own.
+        var downloadHolder = new Border { Child = download, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+        downloadHolder.Bind(OpacityProperty, Shown(nameof(YouTubeImportViewModel.ResultRow.ShowDownload)));
+        downloadHolder.Bind(IsHitTestVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.ShowDownload)));
+
+        // The percent follows the drawn fill (it counts up with the glide), in digits of one width
+        // in a box of fixed width: it neither jitters nor moves what is beside it.
+        var percent = new TextBlock
+        {
+            Name = "RowPercent", Text = "0%", FontSize = 12.5, FontWeight = FontWeight.SemiBold, Opacity = 0.7, Width = 44,
+            TextAlignment = TextAlignment.Right, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            FontFeatures = new FontFeatureCollection { FontFeature.Parse("+tnum") },
+        };
+        bar.ShownPercentChanged += p => percent.Text = p.ToString(System.Globalization.CultureInfo.InvariantCulture) + "%";
+        var percentHolder = new Border { Child = percent, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+        percentHolder.Bind(OpacityProperty, Shown(nameof(YouTubeImportViewModel.ResultRow.ShowPercent)));
+
+        var check = new Avalonia.Controls.Shapes.Path { Name = "DoneCheck", Data = CheckGlyph, Width = CheckWidth, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center };
         check.Bind(Avalonia.Controls.Shapes.Shape.FillProperty, check.GetResourceObservable("AccentColorBrush"));
-        var doneText = new TextBlock { FontSize = 12.5, Opacity = 0.8, VerticalAlignment = VerticalAlignment.Center };
-        doneText.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.StatusText)));
-        var done = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { check, doneText } };
-        done.Bind(IsVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.IsDone)));
-        var actions = new Panel { VerticalAlignment = VerticalAlignment.Center, Children = { download, percent, done } };
+        var doneText = new TextBlock { Name = "DoneText", FontSize = 12.5, Opacity = 0.8, VerticalAlignment = VerticalAlignment.Center };
+        doneText.Bind(TextBlock.TextProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.DoneText)));
+        var doneSizer = new TextBlock { Text = LongestDoneText, FontSize = 12.5, Opacity = 0, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Center };
+        var doneTextCell = new Panel { VerticalAlignment = VerticalAlignment.Center, Children = { doneSizer, doneText } };
+        var show = new Button { Name = "ShowButton", Content = "Show", MinHeight = 0, Padding = new Thickness(12, 4), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        show.Classes.Add("pill-secondary");
+        show.Bind(Button.CommandProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.ShowCommand)));
+        show.Bind(KeyboardNavigation.IsTabStopProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.CanShow)));
+        ToolTip.SetTip(show, "Show it in your library");
+        AutomationName(show, "Show in library");
+        var showHolder = new Border { Child = show, Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        showHolder.Bind(OpacityProperty, Shown(nameof(YouTubeImportViewModel.ResultRow.CanShow)));
+        showHolder.Bind(IsHitTestVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.CanShow)));
+        var done = new StackPanel { Name = "DoneRow", Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Children = { check, doneTextCell, showHolder } };
+        done.Bind(OpacityProperty, Shown(nameof(YouTubeImportViewModel.ResultRow.IsDone)));
+        done.Bind(IsHitTestVisibleProperty, new Binding(nameof(YouTubeImportViewModel.ResultRow.IsDone)));
+        var actions = new Panel { VerticalAlignment = VerticalAlignment.Center, Children = { downloadHolder, percentHolder, done } };
 
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("56,14,*,12,Auto") };
         grid.Children.Add(art);
@@ -382,6 +561,20 @@ public sealed class YouTubeImportView : UserControl
                 return list.Count == 2 && list[0] is true && list[1] is IBrush accent ? accent : Brushes.Transparent;
             }),
         });
+
+        // The picture loads when the row is on screen (a playlist's rows past the first few).
+        card.DataContextChanged += (_, _) => (card.DataContext as YouTubeImportViewModel.ResultRow)?.EnsureThumbnail();
+
+        // The motion starts once the card is on screen with its state: a card that arrives done
+        // (downloaded before) or mid-download shows that state at once instead of fading into it.
+        card.Loaded += (_, _) =>
+        {
+            (card.DataContext as YouTubeImportViewModel.ResultRow)?.EnsureThumbnail();
+            var ease = new CubicEaseOut();
+            foreach (var faded in new Control[] { busy, failed, downloadHolder, percentHolder, done, showHolder })
+                faded.Transitions ??= new Transitions { new DoubleTransition { Property = OpacityProperty, Duration = FadeTime, Easing = ease } };
+            head.Transitions ??= new Transitions { new TransformOperationsTransition { Property = RenderTransformProperty, Duration = GlideTime, Easing = ease } };
+        };
         return card;
     }
 

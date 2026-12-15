@@ -55,6 +55,9 @@ public sealed class TrackContextMenuBuilder
     public MenuItem Metadata { get; private set; } = null!;
     /// <summary>"Move to Album" (GitHub #239): hidden unless the view passes a moveToAlbumCommand.</summary>
     public MenuItem MoveToAlbum { get; private set; } = null!;
+    /// <summary>"Unlink from This Album" (Discord 12-13): hidden; the album page shows it on a row
+    /// it lists through a song link and sets its command after Bind.</summary>
+    public MenuItem UnlinkFromAlbum { get; private set; } = null!;
     public MenuItem Convert { get; private set; } = null!;
     public MenuItem ScanReplayGain { get; private set; } = null!;
     public MenuItem Spectrogram { get; private set; } = null!;
@@ -73,13 +76,24 @@ public sealed class TrackContextMenuBuilder
     /// Hidden unless the view passes a badgeCommand; rebuilt on every Bind since the list changes.</summary>
     public MenuItem Badge { get; private set; } = null!;
     public MenuItem SendToFolder { get; private set; } = null!;
+    /// <summary>GitHub #267: the songs' albums → Get Genres from Discogs. Bound by <see cref="BindDiscogsGenres"/>.</summary>
+    public MenuItem DiscogsGenres { get; private set; } = null!;
     public MenuItem LyricsBackground { get; private set; } = null!;
     public MenuItem LyricsBackgroundChoose { get; private set; } = null!;
     public MenuItem LyricsBackgroundClear { get; private set; } = null!;
+    /// <summary>Discord 11-25: paste a YouTube link (stream or download) or pick from a search.</summary>
+    public MenuItem LyricsBackgroundYouTube { get; private set; } = null!;
+    /// <summary>Discord 11-29: the song's own clip plays in step with it, or loops (checked = in step).</summary>
+    public MenuItem LyricsBackgroundInStep { get; private set; } = null!;
+    /// <summary>The last off-thread length read behind the In step check (tests await it).</summary>
+    internal Task InStepCheckRead { get; private set; } = Task.CompletedTask;
     public MenuItem DontScrobble { get; private set; } = null!;
     public MenuItem ShowFolder { get; private set; } = null!;
     public MenuItem OpenWith { get; private set; } = null!;
     public MenuItem Remove { get; private set; } = null!;
+    /// <summary>"Select": starts the list's checkbox mode with this row checked (Discord, Mapletic
+    /// 12-05). Hidden until the view gives it a command (TrackCheckMode); v2 menus only.</summary>
+    public MenuItem Select { get; private set; } = null!;
 
     /// <summary>Commands plugins registered ("menu.commands"); set once by MainWindowViewModel.
     /// Read on every Bind so enabling/disabling a plugin shows up on the next menu open.</summary>
@@ -142,6 +156,7 @@ public sealed class TrackContextMenuBuilder
 
         Menu = new ContextMenu();
         var items = Menu.Items;
+        Select = new MenuItem { IsVisible = false }; // off-menu: the classic layout has no Select
 
         Play = new MenuItem { MaxWidth = 400 };
         Play.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Play%20ICON.png");
@@ -236,6 +251,10 @@ public sealed class TrackContextMenuBuilder
         MoveToAlbum.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Albums%20ICON.png");
         items.Add(MoveToAlbum);
 
+        UnlinkFromAlbum = new MenuItem { Header = Loc.T("AlbumDetail.UnlinkSong"), IsVisible = false };
+        UnlinkFromAlbum.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Albums%20ICON.png");
+        items.Add(UnlinkFromAlbum);
+
         Convert = new MenuItem { Header = "Convert File", IsVisible = false };
         Convert.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(Convert);
@@ -269,11 +288,15 @@ public sealed class TrackContextMenuBuilder
 
         // Lyrics Background Video ▸ — this song's own clip behind the lyrics page (static
         // commands, so no per-view wiring; "Use default" shows only when the song has one).
-        LyricsBackground = new MenuItem { Header = "Lyrics Background Video" };
+        LyricsBackground = new MenuItem { Header = Loc.T("AlbumDetail.LyricsBackgroundVideo") };
         LyricsBackground.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Lyrics%20ICON.png");
-        LyricsBackgroundChoose = new MenuItem { Header = "Choose video for this song", Command = LyricsBackgroundOverrides.ChooseForTrackCommand };
+        LyricsBackgroundChoose = new MenuItem { Header = Loc.T("Menu.ChooseSongVideo"), Command = LyricsBackgroundOverrides.ChooseForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
-        LyricsBackgroundClear = new MenuItem { Header = "Use default video", Command = LyricsBackgroundOverrides.ClearForTrackCommand };
+        LyricsBackgroundYouTube = new MenuItem { Header = Loc.T("Menu.MusicVideoFromYouTube"), Command = LyricsBackgroundOverrides.MusicVideoFromYouTubeCommand };
+        LyricsBackground.Items.Add(LyricsBackgroundYouTube);
+        LyricsBackgroundInStep = new MenuItem { Header = Loc.T("LyricsVideo.InStep"), Command = LyricsBackgroundOverrides.ToggleInStepForTrackCommand };
+        LyricsBackground.Items.Add(LyricsBackgroundInStep);
+        LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
 
@@ -285,6 +308,9 @@ public sealed class TrackContextMenuBuilder
         SendToFolder = new MenuItem { Header = "Send to Folder…", IsVisible = false };
         SendToFolder.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Folder%20ICON.png");
         items.Add(SendToFolder);
+
+        DiscogsGenres = MenuV2.Row(resourceHost, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        items.Add(DiscogsGenres);
 
         ShowFolder = new MenuItem { Header = "Show Folder" };
         ShowFolder.Icon = CreatePngIcon("avares://Noctis.UI/Assets/Icons/Folder%20ICON.png");
@@ -351,6 +377,8 @@ public sealed class TrackContextMenuBuilder
         items.Add(MenuV2.TileRow(QuickPlay, QuickShuffle, QuickPlayNext, QuickAddToQueue));
 
         items.Add(new Separator());
+        Select = MenuV2.Row(host, Loc.T("Menu.Select"), "MenuLineCheck", visible: false);
+        items.Add(Select);
         AddToPlaylist = MenuV2.Row(host, Loc.T("LibraryAlbums.AddPlaylist"), "MenuLinePlaylistAdd");
         items.Add(AddToPlaylist);
         Favorite = MenuV2.Row(host, Loc.T("LibraryAlbums.Favorites"), "MenuLineHeart");
@@ -383,8 +411,10 @@ public sealed class TrackContextMenuBuilder
         items.Add(new Separator());
         Metadata = MenuV2.Row(host, Loc.T("LibraryAlbums.Metadata"), "MenuLineEdit");
         items.Add(Metadata);
-        MoveToAlbum = MenuV2.Row(host, Loc.T("MoveToAlbum.Menu"), "MenuLineAlbum", visible: false);
+        MoveToAlbum = MenuV2.Row(host, Loc.T("MoveToAlbum.Menu"), "MenuLineMoveToAlbum", visible: false);
         items.Add(MoveToAlbum);
+        UnlinkFromAlbum = MenuV2.Row(host, Loc.T("AlbumDetail.UnlinkSong"), "MenuLinePlaylistRemove", visible: false);
+        items.Add(UnlinkFromAlbum);
         Lyrics = MenuV2.Row(host, Loc.T("Tab.Lyrics"), "MenuLineLyrics");
         SearchLyrics = new MenuItem { Header = Loc.T("Lyrics.SearchLyrics") };
         Lyrics.Items.Add(SearchLyrics);
@@ -400,6 +430,17 @@ public sealed class TrackContextMenuBuilder
         LyricsBackground = MenuV2.Row(host, Loc.T("AlbumDetail.LyricsBackgroundVideo"), "MenuLineVideo");
         LyricsBackgroundChoose = new MenuItem { Header = Loc.T("Menu.ChooseSongVideo"), Command = LyricsBackgroundOverrides.ChooseForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
+        LyricsBackgroundYouTube = new MenuItem { Header = Loc.T("Menu.MusicVideoFromYouTube"), Command = LyricsBackgroundOverrides.MusicVideoFromYouTubeCommand };
+        LyricsBackground.Items.Add(LyricsBackgroundYouTube);
+        // Same set and order as the island's Lyrics Background Video submenu (Discord 11-29).
+        LyricsBackgroundInStep = new MenuItem
+        {
+            Header = Loc.T("LyricsVideo.InStep"),
+            Command = LyricsBackgroundOverrides.ToggleInStepForTrackCommand,
+            Icon = new LineIcon { Data = MenuV2.FindGeometry(host, "MenuLineCheck"), Classes = { "mv2-icon", "mv2-check" } },
+        };
+        ToolTip.SetTip(LyricsBackgroundInStep, Loc.T("LyricsVideo.InStepTip"));
+        LyricsBackground.Items.Add(LyricsBackgroundInStep);
         LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForTrackCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
@@ -418,6 +459,9 @@ public sealed class TrackContextMenuBuilder
         Tools.Items.Add(Spectrogram);
         SendToFolder = MenuV2.Row(host, Loc.T("SendTo.Title"), "MenuLineSendToFolder", visible: false);
         Tools.Items.Add(SendToFolder);
+        // GitHub #267
+        DiscogsGenres = MenuV2.Row(host, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        Tools.Items.Add(DiscogsGenres);
         OpenWith = MenuV2.Row(host, Loc.T("Menu.OpenFileWith"), "MenuLineOpenWith");
         Tools.Items.Add(OpenWith);
         DontScrobble = MenuV2.Row(host, string.Empty, "MenuLineScrobbleOff", visible: false);
@@ -565,8 +609,23 @@ public sealed class TrackContextMenuBuilder
         BindOptional(MoveToAlbum, moveToAlbumCommand, track);
 
         LyricsBackgroundChoose.CommandParameter = track;
+        LyricsBackgroundYouTube.CommandParameter = track;
+        LyricsBackgroundYouTube.IsVisible = !track.IsRemoteStream;
         LyricsBackgroundClear.CommandParameter = track;
-        LyricsBackgroundClear.IsVisible = LyricsBackgroundOverrides.HasOverride(LyricsBackgroundOverrides.KeyForTrack(track));
+        var hasOwnVideo = LyricsBackgroundOverrides.HasOverride(LyricsBackgroundOverrides.KeyForTrack(track));
+        LyricsBackgroundClear.IsVisible = hasOwnVideo;
+        LyricsBackgroundInStep.CommandParameter = track;
+        LyricsBackgroundInStep.IsVisible = hasOwnVideo;
+        if (LyricsBackgroundInStep.Icon is Control inStepCheck)
+        {
+            inStepCheck.IsVisible = false;
+            // What is known now; an unknown clip length is read off the UI thread (12-01).
+            if (hasOwnVideo)
+                InStepCheckRead = LyricsBackgroundOverrides.ShowInStep(track, on =>
+                {
+                    if (ReferenceEquals(LyricsBackgroundInStep.CommandParameter, track)) inStepCheck.IsVisible = on;
+                });
+        }
 
         ScrobbleMenu.BindTrack(DontScrobble, track);
 
@@ -708,6 +767,16 @@ public sealed class TrackContextMenuBuilder
         if (string.IsNullOrWhiteSpace(pathData)) return null;
         try { return Geometry.Parse(pathData); }
         catch { return null; }
+    }
+
+    /// <summary>
+    /// GitHub #267: "Get Genres from Discogs" for the song's album (or the albums of the
+    /// Ctrl-selection it is in); hidden when null. Call after <see cref="Bind"/>.
+    /// </summary>
+    public void BindDiscogsGenres(Track track, ICommand? discogsGenresCommand)
+    {
+        BindOptional(DiscogsGenres, discogsGenresCommand, track);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
     }
 
     private static void BindOptional(MenuItem item, ICommand? command, Track track)

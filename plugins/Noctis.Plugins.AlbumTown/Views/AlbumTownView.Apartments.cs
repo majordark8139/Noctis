@@ -124,7 +124,7 @@ public sealed partial class AlbumTownView
 
         _shelfSearch = new TextBox
         {
-            PlaceholderText = "Search the shelf",
+            Watermark = "Search the shelf",
             Width = 200,
             CornerRadius = new CornerRadius(999),
             Padding = new Thickness(14, 6),
@@ -495,7 +495,7 @@ public sealed partial class AlbumTownView
         _pickerCount = new TextBlock { FontSize = 12, Margin = new Thickness(0, 2, 0, 8) };
         _pickerSearch = new TextBox
         {
-            PlaceholderText = "Search this playlist",
+            Watermark = "Search this playlist",
             CornerRadius = new CornerRadius(999),
             Padding = new Thickness(14, 6),
             MinHeight = 0,

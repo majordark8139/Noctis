@@ -27,6 +27,11 @@ public sealed partial class ShellViewModel : ObservableObject
         Player.PropertyChanged += OnPlayerChanged;
         Player.PlayRecorded += OnPlayRecorded;
         Player.PlayCountThresholdPercent = () => PlayCountThresholdPercent;
+        // A finished scan may have brought or taken sidecars: lyrics are looked up afresh.
+        Library.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(LibraryViewModel.IsScanning) && !Library.IsScanning) Lyrics.ForgetLookups();
+        };
         Search = new SearchPageViewModel(this);
     }
 
@@ -93,6 +98,8 @@ public sealed partial class ShellViewModel : ObservableObject
             try { Account?.DecidePlay(track, verdict); }
             catch (Exception ex) { DebugLog.Write("Account", $"Marking a desktop play failed: {ex.Message}"); }
         };
+        // The computer's "Don't scrobble" list, as the last sync brought it, holds for plays the phone sends itself.
+        scrobbler.ComputerExcluded ??= () => Account?.ComputerScrobbling?.Excluded;
         _ = scrobbler.EnsureLoadedAsync();
     }
 
@@ -109,6 +116,10 @@ public sealed partial class ShellViewModel : ObservableObject
     /// <summary>The album page's description paragraph (Last.fm on Android); null in tests unless
     /// injected, and the paragraph then stays hidden.</summary>
     public IAlbumDescriptionSource? AlbumDescriptions { get; init; }
+
+    /// <summary>The artist page's biography paragraph (Last.fm on Android, the album description's
+    /// twin); null in tests unless injected, and the paragraph then stays hidden.</summary>
+    public IArtistBiographySource? ArtistBiographies { get; init; }
 
     /// <summary>The connected Last.fm account's charts for Home's From Your Last.fm and Discover
     /// on Last.fm (GitHub #177); null in tests unless injected, and both sections then stay hidden.</summary>
@@ -638,11 +649,21 @@ public sealed partial class ShellViewModel : ObservableObject
         if (value) UnfoldTabBar();
     }
 
+    // Whether the player had a song when the mini bar's visibility was last raised for it.
+    private bool _miniBarHadTrack;
+
     private void OnPlayerChanged(object? sender, PropertyChangedEventArgs e)
     {
         OnPlayerChangedForPickUp(e);
-        if (e.PropertyName is nameof(NowPlayingViewModel.HasTrack) or nameof(NowPlayingViewModel.CurrentTrack))
+        // Only when the player gains or loses its song: every Next and Previous raised these with
+        // the same values, and the shell re-ran its chrome layout for them in the button's press
+        // (Duckyvictus 11-26, "next and previous ... lag and stutter when switching between songs";
+        // 4.9 of a skip's 12.7 ms headless on a 6,072-song queue). The other inputs (Now Playing
+        // open, selecting, the tab bar folded) raise these themselves.
+        if (e.PropertyName is nameof(NowPlayingViewModel.HasTrack) or nameof(NowPlayingViewModel.CurrentTrack)
+            && Player.HasTrack != _miniBarHadTrack)
         {
+            _miniBarHadTrack = Player.HasTrack;
             OnPropertyChanged(nameof(IsMiniBarVisible));
             OnPropertyChanged(nameof(IsMiniBarExpandedVisible));
             OnPropertyChanged(nameof(IsMiniBarInlineVisible));
@@ -1054,12 +1075,16 @@ public sealed partial class ShellViewModel : ObservableObject
     private void RecordRemotePlay()
     {
         // PlayRecorded fires only while the recorded track is still CurrentTrack. Share with
-        // Computer off keeps the play on the phone.
-        if (!ShareHistoryWithComputer) return;
+        // Computer off keeps the play on the phone (its time noted: the computer's count never holds it).
         if (Account is not { } account || Player.CurrentTrack is not { } track) return;
         try
         {
             if (account.DesktopIdOf(track) is null) return;
+            if (!ShareHistoryWithComputer)
+            {
+                account.RecordKeptPlay(track, DateTime.UtcNow);
+                return;
+            }
             // With the scrobbler following playback, the play waits for its verdict (Through
             // Computer then has the computer send it on, once, only if it counted). Without one
             // nothing would ever decide it: it is sent as a plain count.
@@ -1263,6 +1288,36 @@ public sealed partial class ShellViewModel : ObservableObject
     }
 
     [RelayCommand] private void OpenRecentlyPlayed() => Navigate(new RailGridPageViewModel(this, "Mobile.RecentlyPlayed", () => Library.RecentlyPlayedRail));
+
+    /// <summary>Home's Listening Stats card and Settings › Listening History's figures (Discord
+    /// #mobile-beta, 11-22 and 11-29); built when first shown.</summary>
+    public ListeningStatsViewModel ListeningStats => _listeningStats ??= CreateListeningStats();
+    private ListeningStatsViewModel? _listeningStats;
+
+    private ListeningStatsViewModel CreateListeningStats()
+    {
+        var stats = new ListeningStatsViewModel(this);
+        stats.Refresh();
+        return stats;
+    }
+
+    /// <summary>Home's Listening Stats card: Settings › Listening History, the phone's history page
+    /// that holds the stats (Back goes to Settings' top level).</summary>
+    [RelayCommand]
+    private void OpenListeningStats()
+    {
+        if (Pages.OfType<SettingsPageViewModel>().FirstOrDefault() is { } open)
+        {
+            open.Pane = SettingsPane.History;
+            return;
+        }
+        var page = new SettingsPageViewModel(this) { Pane = SettingsPane.History };
+        Present(page);
+        _ = page.LoadAsync();
+    }
+
+    /// <summary>The play log was cleared: the card (once built) re-reads it.</summary>
+    internal void RefreshListeningStats() => _listeningStats?.Refresh();
 
     /// <summary>Home › Top Artists: the rail's artists as a grid.</summary>
     [RelayCommand] private void OpenTopArtists() => Navigate(new RailGridPageViewModel(this, "Home.TopArtists", () => Library.TopArtistsRail));
@@ -1728,17 +1783,33 @@ public sealed partial class ShellViewModel : ObservableObject
         if (Player.CurrentTrack is { } track) Sheet = ContextSheetViewModel.ForTrack(this, track);
     }
 
-    /// <summary>Now Playing's artist line (Apple's): a glass bubble out of the artist with Go to
-    /// Album and Go to Artist, each opening its page (Navigate closes the player).</summary>
+    /// <summary>Now Playing's artist line (beta 6, #mobile-beta): straight to the artist page, the
+    /// one the ⋯ menu's Go to Artist opens (Navigate closes the player). A song credited to several
+    /// artists asks which first, on a glass bubble out of the artist (<see cref="TrackLinksMenuViewModel"/>).</summary>
     [RelayCommand]
-    private void OpenCurrentLinks()
+    private void GoToCurrentArtist()
     {
         if (Player.CurrentTrack is not { } track) return;
+        var artists = TrackLinksMenuViewModel.ArtistsOf(track);
+        if (artists.Count < 2)
+        {
+            OpenArtist(track.GroupingArtist);
+            return;
+        }
         Sheet = null;
         LibraryMenu = null;
         OptionsMenu = null;
         QualityCard = null;
-        LinksMenu = new TrackLinksMenuViewModel(this, track);
+        LinksMenu = new TrackLinksMenuViewModel(this, track, artists);
+    }
+
+    /// <summary>Now Playing's title (beta 6, #mobile-beta): straight to the song's album. A song
+    /// with no album of its own (the shared "Unknown Album" bucket) has none to open: nothing happens.</summary>
+    [RelayCommand]
+    private void GoToCurrentAlbum()
+    {
+        if (Player.CurrentTrack is not { } track || !Track.IsRealAlbumName(track.Album)) return;
+        OpenAlbum(Library.Service.GetAlbumById(track.AlbumId));
     }
 
     /// <summary>Now Playing's quality badge: what the playing file is, on a glass card out of the
@@ -1785,6 +1856,37 @@ public sealed partial class ShellViewModel : ObservableObject
     {
         if (Account is { IsSignedIn: true } && CurrentPage is not ComputerRemotePageViewModel)
             Navigate(new ComputerRemotePageViewModel(this, Account));
+    }
+
+    /// <summary>
+    /// A menu's Play on Computer (Discord #mobile-beta 11-29, Halil: "play directly from pc noctis to
+    /// mobile noctis … so only one plays at a time"): the computer's desktop songs among
+    /// <paramref name="tracks"/> replace its queue and play there. From the playing song's own menu
+    /// the phone's whole queue goes, at its place, and the phone pauses: the music moves over. Then
+    /// the Remote shows the computer playing; a computer that refused or could not be reached
+    /// leaves the phone as it was, and the Remote says why.
+    /// </summary>
+    internal async Task PlayOnComputerAsync(IReadOnlyList<Track> tracks, bool movePlayback)
+    {
+        if (Account is not { IsSignedIn: true } account) return;
+        ComputerCommand? command = null;
+        if (movePlayback && CaptureQueueShare() is { } share)
+            command = ComputerCommand.PlayQueue(share.Ids, share.Current, share.PositionMs);
+        else if (tracks.Select(account.DesktopIdOf).OfType<Guid>().ToList() is { Count: > 0 } ids)
+            command = ComputerCommand.PlayQueue(ids, ids[0], 0);
+        if (command == null) return;
+        var computer = account.Account is { } a ? AccountPageViewModel.ServerLabel(a) : string.Empty;
+        try
+        {
+            await account.ControlComputerAsync(command, withQueue: false);
+            if (movePlayback && Player.IsPlaying) Player.TogglePlayPauseCommand.Execute(null);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Remote", $"Play on computer failed: {(ex as NoctisServerException)?.Kind.ToString() ?? ex.GetType().Name}");
+            Player.Notice = Loc.T("Mobile.Remote.PlayOnFailed", computer);
+        }
+        OpenComputerRemote();
     }
 
     /// <summary>The sheet's Download: fetches <paramref name="tracks"/> for offline play, as one start
@@ -1855,6 +1957,7 @@ public sealed partial class ShellViewModel : ObservableObject
         await Lyrics.InitializeAsync(settings);
         // ReplayGain before the queue restore too: the restored song's level is set as it loads.
         await Player.LoadReplayGainAsync(settings);
+        if (settings != null) Player.ApplySleepTimerSettings(settings);
         try
         {
             await Player.RestoreStateAsync();

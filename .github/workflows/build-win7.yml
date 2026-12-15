@@ -3,6 +3,7 @@ name: Build Windows 7 SP1 x64
 on:
   push:
     branches:
+      - feat/win7-lossless-v1.8.0
       - feat/win7-lossless-v1.7.2
       - feat/win7-lossless-v1.7.1
       - feat/win7-lossless-v1.6.9
@@ -36,6 +37,27 @@ jobs:
       - name: Publish self-contained Windows 7 x64 package
         run: dotnet publish src/Noctis/Noctis.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ./dist/noctis-win7
 
+      - name: Verify PluginCheck and official Windows 7 plugins build
+        shell: pwsh
+        run: |
+          dotnet build tools/Noctis.PluginCheck/Noctis.PluginCheck.csproj -c Release -r win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $plugins = @(
+            'plugins/Noctis.Plugins.ABLoop/Noctis.Plugins.ABLoop.csproj',
+            'plugins/Noctis.Plugins.AlbumRoulette/Noctis.Plugins.AlbumRoulette.csproj',
+            'plugins/Noctis.Plugins.AlbumTown/Noctis.Plugins.AlbumTown.csproj',
+            'plugins/Noctis.Plugins.Chords/Noctis.Plugins.Chords.csproj',
+            'plugins/Noctis.Plugins.LyricMotion/Noctis.Plugins.LyricMotion.csproj',
+            'plugins/Noctis.Plugins.Mixxx/Noctis.Plugins.Mixxx.csproj',
+            'plugins/Noctis.Plugins.TrueShuffle/Noctis.Plugins.TrueShuffle.csproj',
+            'plugins/Noctis.Plugins.YouTubeImport/Noctis.Plugins.YouTubeImport.csproj'
+          )
+          foreach ($p in $plugins) {
+            Write-Host "Building $p ..."
+            dotnet build $p -c Release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Archive Windows 7 release package
         shell: pwsh
         run: |
@@ -56,6 +78,7 @@ jobs:
           retention-days: 30
 
       - name: Upload asset to GitHub Release
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         continue-on-error: true
         env:

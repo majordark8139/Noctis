@@ -33,6 +33,23 @@ public interface IMetadataService
     }
 
     /// <summary>
+    /// The scan's read: as <see cref="ReadTrackMetadata(ScanEntry, out byte[])"/>, with the embedded
+    /// picture's <see cref="TrackArtwork.Fingerprint"/> for every song but its bytes only when
+    /// <paramref name="wantArt"/> asks for them for the track read (the first song seen of an
+    /// album), in a buffer from <paramref name="pool"/> where the reader can; the caller disposes
+    /// <paramref name="embeddedArt"/>. A big library's songs each carry a picture of up to ~15 MB;
+    /// reading every one into memory only to hash it was most of what a first scan allocated (12-14).
+    /// </summary>
+    Track? ReadTrackMetadata(ScanEntry entry, Func<Track, bool> wantArt, System.Buffers.ArrayPool<byte> pool,
+        out PictureBytes? embeddedArt, out string? artFingerprint)
+    {
+        var track = ReadTrackMetadata(entry, out var art);
+        artFingerprint = TrackArtwork.Fingerprint(art);
+        embeddedArt = track != null && wantArt(track) ? PictureBytes.Of(art) : null;
+        return track;
+    }
+
+    /// <summary>
     /// Extracts album artwork for an audio file: the embedded cover if there is one,
     /// otherwise a cover image sitting next to it — the latter only when the file
     /// names an album, since art for the shared "Unknown Album" bucket would be
@@ -40,6 +57,13 @@ public interface IMetadataService
     /// Returns the raw image bytes, or null when no artwork applies.
     /// </summary>
     byte[]? ExtractAlbumArt(string filePath);
+
+    /// <summary>
+    /// As <see cref="ExtractAlbumArt(string)"/>, into a buffer from <paramref name="pool"/> where
+    /// the reader can (see <see cref="PictureBytes"/>); the caller disposes the result.
+    /// </summary>
+    PictureBytes? ExtractAlbumArt(string filePath, System.Buffers.ArrayPool<byte> pool)
+        => PictureBytes.Wrap(ExtractAlbumArt(filePath));
 
     /// <summary>
     /// The file's own embedded cover only (no folder fallback) — what per-track covers
@@ -96,16 +120,24 @@ public interface IMetadataService
     /// </summary>
     bool WriteTrackMetadata(Track track, string targetFilePath, string? titleOverride = null);
 
-    /// <summary>
-    /// GitHub #239 Move to Album: <see cref="WriteTrackMetadata(Track)"/> plus the album's
-    /// identity tags (sort names, MusicBrainz release ids) in the same save. The default writes
-    /// the track's tags only, so test stubs keep compiling.
-    /// </summary>
-    bool WriteTrackMetadata(Track track, AlbumIdentityTags albumIdentity) => WriteTrackMetadata(track);
-
     /// <summary>GitHub #239: the album identity tags of a file (see <see cref="AlbumIdentityTags"/>);
     /// null when it cannot be read. The default reads nothing.</summary>
     AlbumIdentityTags? ReadAlbumIdentity(string filePath) => null;
+
+    /// <summary>
+    /// Group into One Album, Move to Album and Undo Grouping (<see cref="AlbumFileWrite"/>):
+    /// first puts back <see cref="AlbumFileWrite.Restore"/>'s original values, then sets only
+    /// <see cref="AlbumFileWrite.Tags"/>' album tags; every other tag stays as the file has it.
+    /// <paramref name="replaced"/> is what the album tags replaced, as the file had it (for Undo).
+    /// <paramref name="background"/>: the player never lets go of the file for it, so a playing
+    /// file may fail and is retried later. Returns false when the file could not be written. The
+    /// default writes nothing, so test stubs keep compiling.
+    /// </summary>
+    bool WriteAlbumTags(string filePath, AlbumFileWrite write, bool background, out RawTagSnapshot? replaced)
+    {
+        replaced = null;
+        return false;
+    }
 
     /// <summary>
     /// Sets the embedded album artwork on an audio file.

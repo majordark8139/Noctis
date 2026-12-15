@@ -66,6 +66,29 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
 
     private static readonly ConditionalWeakTable<Bitmap, TunedArt> TunedCache = new();
 
+    static PreBlurredArtworkConverter() => Noctis.Services.ArtworkCache.Disposing += OnSourceDisposing;
+
+    /// <summary>
+    /// A cover the cache is disposing (the song moved on and nothing shows it any more): its
+    /// blurred copies go with it. They were left to the finalizer, one 128 px native bitmap per
+    /// song for as long as no full collection happened to run. Every surface that showed one
+    /// binds the player's current cover, so it already shows the next song's copy. Disposed on
+    /// the UI thread after the render that may still hold the old one. The phone's washes are
+    /// left as they were: they are shown from their own caches.
+    /// </summary>
+    private static void OnSourceDisposing(Bitmap source)
+    {
+        Bitmap? blurred = null, tuned = null;
+        if (Cache.TryGetValue(source, out var b)) { blurred = b; Cache.Remove(source); }
+        if (TunedCache.TryGetValue(source, out var t)) { tuned = t.Result; t.Result = null; TunedCache.Remove(source); }
+        if (blurred is null && tuned is null) return;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            blurred?.Dispose();
+            tuned?.Dispose();
+        }, Avalonia.Threading.DispatcherPriority.Background);
+    }
+
     public object? Convert(IList<object?> values, Type targetType, object? parameter, CultureInfo culture)
     {
         var art = values.Count > 0 ? values[0] : null;
@@ -158,6 +181,10 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
     // native buffer and frees it after (MobileWashCacheTests); Skia, the phone's, reads back fine.
     private static readonly ConditionalWeakTable<Bitmap, StrongBox<WashTones>> WashToneCache = new();
 
+    /// <summary>The "wash" this converter already made of <paramref name="source"/>, or null: a
+    /// caller that makes washes off the UI thread shows a known one at once.</summary>
+    public static Bitmap? CachedWash(Bitmap source) => WashCache.TryGetValue(source, out var wash) ? wash : null;
+
     /// <summary>The <see cref="WashTones"/> of a bitmap this converter made as a "wash"; null for any other bitmap.</summary>
     public static WashTones? WashTonesOf(Bitmap wash) => WashToneCache.TryGetValue(wash, out var tones) ? tones.Value : null;
 
@@ -165,8 +192,8 @@ public class PreBlurredArtworkConverter : IValueConverter, IMultiValueConverter
     /// black; plus the rest of white, over white.</summary>
     internal static WashTones MeasureTones(byte[] pixels)
     {
-        // The Now Playing wash is made on the UI thread (its binding): DominantColorExtractor's
-        // relative luminance from a table, not six Math.Pow calls a pixel.
+        // Every 128 px pixel, for each wash: DominantColorExtractor's relative luminance from a
+        // table, not six Math.Pow calls a pixel.
         var lin = LinearTable;
         Color brightest = Colors.Black, darkest = Colors.White;
         double most = -1, least = 2;

@@ -103,8 +103,12 @@ public sealed partial class NowPlayingViewModel : ObservableObject, IDisposable
     }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasTrack), nameof(Quality), nameof(HasQuality), nameof(HasNext))]
+    [NotifyPropertyChangedFor(nameof(HasTrack), nameof(Quality), nameof(HasQuality), nameof(HasNext), nameof(HasAlbum))]
     private Track? _currentTrack;
+
+    /// <summary>The song is on an album of its own (not the shared "Unknown Album" bucket): Now
+    /// Playing's title opens it (ShellViewModel.GoToCurrentAlbum).</summary>
+    public bool HasAlbum => CurrentTrack != null && Track.IsRealAlbumName(CurrentTrack.Album);
 
     /// <summary>Now Playing's quality badge: the playing file's class (<see cref="TrackQuality"/>),
     /// null (no badge) for a file with no codec to name. Changes only with the track.</summary>
@@ -585,6 +589,7 @@ public sealed partial class NowPlayingViewModel : ObservableObject, IDisposable
         Position = position;
         if (_player.State != PlaybackState.Stopped)
             _player.Seek(position);
+        Seeked?.Invoke(this, position);
         // While paused there are no position ticks to carry this to disk on the usual
         // 5-second cadence, so a seek made just before process death would otherwise be lost.
         if (_player.State != PlaybackState.Playing)
@@ -749,7 +754,7 @@ public sealed partial class NowPlayingViewModel : ObservableObject, IDisposable
         _startedFrom = _unrecordedFrom;
         // Up Next first: whoever reacts to the new CurrentTrack (Pick Up on Computer sends the
         // queue on it) read the old Up Next, still headed by this very song, and sent it twice.
-        SyncUpNext();
+        SyncUpNext(slide: true);
         CurrentTrack = track;
         Position = fromPosition ?? TimeSpan.Zero;
         Duration = track.Duration;
@@ -796,9 +801,14 @@ public sealed partial class NowPlayingViewModel : ObservableObject, IDisposable
         SaveStateNow();
     }
 
-    private void SyncUpNext()
+    /// <param name="slide">A song starting: a skip moves the run along by one, so Up Next takes
+    /// one Remove (Previous: one Add) instead of a Reset that copied the whole list (a
+    /// library-sized queue) and rebuilt the Queue's rows in the button's press. A new queue or a
+    /// shuffle is still one Reset; queue edits keep their one Reset.</param>
+    private void SyncUpNext(bool slide = false)
     {
-        UpNext.ReplaceAll(_queue.UpNext);
+        if (slide) UpNext.ShiftTo(_queue.UpNext);
+        else UpNext.ReplaceAll(_queue.UpNext);
         OnPropertyChanged(nameof(HasUpNext));
         SyncPlayedSongs();
         OnPropertyChanged(nameof(HasNext));   // the mini player greys its Next with nothing to skip to
@@ -913,6 +923,10 @@ public sealed partial class NowPlayingViewModel : ObservableObject, IDisposable
 
     /// <summary>Every position tick, with whether audio is moving (the scrobbler's played-time clock).</summary>
     public event EventHandler<bool>? PlaybackTick;
+
+    /// <summary>A seek was committed (a line tapped, the timeline let go), with its target: the
+    /// lyrics clock anchors on it (the desktop player's Seeked).</summary>
+    public event EventHandler<TimeSpan>? Seeked;
 
     private void RecordStartedPlay()
     {

@@ -92,7 +92,7 @@ public class PersistenceService : IPersistenceService
     /// </summary>
     internal static void TryRestrictToOwner(string path, bool isDirectory)
     {
-#if !NET6_0_OR_GREATER || WINDOWS
+#if !NET7_0_OR_GREATER || WINDOWS
         return;
 #else
         if (OperatingSystem.IsWindows()) return;
@@ -142,6 +142,8 @@ public class PersistenceService : IPersistenceService
         var settings = loaded ?? new AppSettings { CommunityPluginsEnabled = false };
         // GitHub #230: this computer's own slot (its window places, output device, interface
         // size and sign-ins) wins over what another computer sharing the folder saved last.
+        // macOS/Linux: the key store is asked off this thread (the UI's at start), once a run.
+        await Protector.PrepareKeyAsync(create: false);
         var slot = ComputerStore.ReadSlot(DataDirectory, Protector.ComputerId);
         ApplyComputerSettings(settings, slot);
         settings.ClampToValidRanges();
@@ -200,6 +202,19 @@ public class PersistenceService : IPersistenceService
     {
         return TryReadSettingAtLaunch(dataDirectory, propertyName, out var value) &&
                value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
+            ? number
+            : fallback;
+    }
+
+    /// <summary>
+    /// One number setting straight from the saved settings, for the few the UI needs before
+    /// its first window is shown (where the window was). Missing file, missing key, a
+    /// non-number or a damaged file read as <paramref name="fallback"/>.
+    /// </summary>
+    public static double ReadDoubleSettingAtLaunch(string dataDirectory, string propertyName, double fallback)
+    {
+        return TryReadSettingAtLaunch(dataDirectory, propertyName, out var value) &&
+               value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)
             ? number
             : fallback;
     }
@@ -284,6 +299,7 @@ public class PersistenceService : IPersistenceService
 
     private async Task SaveSettingsCoreAsync(AppSettings settings)
     {
+        await Protector.PrepareKeyAsync(create: true).ConfigureAwait(false);
         // Roll the last known-good file aside before overwriting it. settings.json is
         // small and saves are debounced, so the copy is cheap next to the write itself —
         // and it is the difference between "the file got truncated" and "the user lost
@@ -441,6 +457,16 @@ public class PersistenceService : IPersistenceService
         await SaveJsonAsync(LibraryPath, tracks, CompactJsonOptions);
     }
 
+    public async Task<bool> CommitLyricsAsync(IReadOnlyCollection<Track> tracks)
+    {
+        await Task.Run(() =>
+        {
+            foreach (var track in tracks)
+                track.CommitLyricsToStore(_lyricsStore);
+        });
+        return true;
+    }
+
     // ── Playlists ─────────────────────────────────────────────
 
     /// <summary>playlists.json exists but could not be read this session (damaged, or a value a
@@ -548,7 +574,82 @@ public class PersistenceService : IPersistenceService
         return Path.Combine(ArtworkDirectory, $"{albumId}.jpg");
     }
 
+    /// <summary>
+    /// Raised (on the writing thread) after a cover file is written. The app hands it to the
+    /// bitmap cache: a cover written back at a path a control found empty (Clear Artwork Cache,
+    /// then the heal) keeps the same path, so nothing else tells that control to load it.
+    /// </summary>
+    public static event Action<string>? ArtworkSaved;
+
+    /// <summary>
+    /// Writes the form a cover is kept in to <paramref name="output"/> and returns true, or writes
+    /// nothing and returns false to keep the bytes as they came. It reads <paramref name="source"/>
+    /// during the call only (it may be a pooled buffer).
+    /// </summary>
+    public delegate bool CoverEncoder(ReadOnlyMemory<byte> source, Stream output);
+
+    /// <summary>
+    /// How a cover is kept in the cache, set once by the app that has an image codec (the desktop
+    /// app: JPEG for the big lossless pictures, 12-14): a re-encoded picture carrying its source's
+    /// fingerprint (<see cref="CoverCacheStamp"/>), written straight to the cache file (12-14: no
+    /// copy of the JPEG in memory on the way). Null: covers are stored as they come.
+    /// </summary>
+    public static CoverEncoder? CoverCacheEncoder { get; set; }
+
+    /// <summary>
+    /// Set by the app beside <see cref="CoverCacheEncoder"/>: a cover a scan or a cover rebuild saves
+    /// (<see cref="SaveArtworkForPass"/>) is written as it came and handed here, to be re-encoded
+    /// in the background. The pass then never waits for the encoder: a 3000 px re-encode holds
+    /// ~90 MB of native memory for ~0.4 s, so doing them in the pass either held 700 MB (eight at
+    /// once) or made the pass two to three times slower (three at once, 12-14). Null: encoded at once.
+    /// </summary>
+    public static Action<string>? CoverCacheDeferral { get; set; }
+
+    /// <summary>Writes the cover that came as <paramref name="imageData"/> to <paramref name="path"/>
+    /// (atomically), in the form <see cref="CoverCacheEncoder"/> gives it, else as it came.</summary>
+    internal static void WriteCover(string path, ReadOnlyMemory<byte> imageData)
+    {
+        // Kept as it came (or the encoder failed): written as it came.
+        if (CoverCacheEncoder is { } encode && Helpers.AtomicFileWriter.TryWrite(path, temp =>
+            {
+                using var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16);
+                try { return encode(imageData, output); }
+                catch { return false; }
+            }))
+            return;
+        Helpers.AtomicFileWriter.WriteAllBytes(path, imageData.Span);
+    }
+
     public void SaveArtwork(Guid albumId, byte[] imageData)
+    {
+        // As before: nothing to write (the write of a null array threw and was swallowed).
+        if (imageData is null) return;
+        SaveArtwork(albumId, imageData.AsMemory());
+    }
+
+    /// <inheritdoc />
+    public void SaveArtworkForPass(Guid albumId, ReadOnlyMemory<byte> imageData)
+    {
+        if (CoverCacheEncoder is null || CoverCacheDeferral is not { } later)
+        {
+            SaveArtwork(albumId, imageData);
+            return;
+        }
+        if (albumId == Track.UnknownAlbumBucketId) return;
+        try
+        {
+            var path = GetArtworkPath(albumId);
+            Helpers.AtomicFileWriter.WriteAllBytes(path, imageData.Span);
+            ArtworkSaved?.Invoke(path);
+            later(path);
+        }
+        catch
+        {
+            // Non-critical: if artwork save fails, we just won't have a cached image
+        }
+    }
+
+    public void SaveArtwork(Guid albumId, ReadOnlyMemory<byte> imageData)
     {
         // The "Unknown Artist::Unknown Album" bucket is one AlbumId shared by every
         // track without a real album identity, and art cached under it shows on ALL
@@ -560,7 +661,9 @@ public class PersistenceService : IPersistenceService
         try
         {
             // Never in place: the grid may be decoding this file right now (GitHub #224).
-            Helpers.AtomicFileWriter.WriteAllBytes(GetArtworkPath(albumId), imageData);
+            var path = GetArtworkPath(albumId);
+            WriteCover(path, imageData);
+            ArtworkSaved?.Invoke(path);
         }
         catch
         {
@@ -590,8 +693,9 @@ public class PersistenceService : IPersistenceService
 
     // ── Secret protection (Windows DPAPI) ─────────────────────
     // Scrobbler credentials are encrypted per-user at rest so settings.json no
-    // longer holds them in plaintext. Windows-only: macOS/Linux keep plaintext
-    // (Keychain/libsecret integration is out of scope). Fails open on protect
+    // longer holds them in plaintext. ProtectSecret is Windows DPAPI; on macOS/Linux
+    // SecretProtector encrypts with a key kept in the Keychain / Secret Service, and
+    // keeps plain text (owner-only folder) when that store cannot be used. Fails open on protect
     // (plaintext beats losing the session) and fails closed on unprotect (a blob
     // from another machine/user just forces a re-authentication).
 
@@ -652,6 +756,14 @@ public class PersistenceService : IPersistenceService
         nameof(AppSettings.MiniPlayerHeight),
         nameof(AppSettings.MiniPlayerX),
         nameof(AppSettings.MiniPlayerY),
+        // Full Artwork decides what that size shows.
+        nameof(AppSettings.MiniPlayerFullArtwork),
+        nameof(AppSettings.MiniPlayerFullArtworkWidth),
+        nameof(AppSettings.MiniPlayerFullArtworkHeight),
+        // So does Lyrics below, with its own size.
+        nameof(AppSettings.MiniPlayerLyricsBelow),
+        nameof(AppSettings.MiniPlayerLyricsBelowWidth),
+        nameof(AppSettings.MiniPlayerLyricsBelowHeight),
         nameof(AppSettings.AudioOutputDeviceId),
         // Both follow the output device: exclusive mode opens it directly, and multichannel
         // output needs that computer's speakers.
@@ -661,15 +773,43 @@ public class PersistenceService : IPersistenceService
         // Programs on this computer's disks, and its graphics card.
         nameof(AppSettings.FfmpegPath),
         nameof(AppSettings.YtDlpPath),
+        // The browser whose YouTube sign-in yt-dlp reads is one installed on this computer.
+        nameof(AppSettings.MusicVideoUseBrowserCookies),
+        nameof(AppSettings.MusicVideoCookiesBrowser),
+        nameof(AppSettings.MusicVideoCookiesProfile),
         nameof(AppSettings.ExternalOpenAppPath),
         nameof(AppSettings.LyricsStudioUseGpu),
         // The Convert dialog's last output folder: a folder on this computer's disks.
         nameof(AppSettings.ConverterOutputFolder),
+        // What this computer's processor and memory can afford for the artist page's video.
+        nameof(AppSettings.ArtistVideoQuality),
+        // ... and for a music video.
+        nameof(AppSettings.MusicVideoQuality),
+    };
+
+    /// <summary>
+    /// Per-computer settings a computer without a value of its own does not take from
+    /// settings.json (what another computer saved last) but from a fresh install's: a 2160p
+    /// artist video costs ~1 GB and a CPU core, so a laptop opening a desktop's data folder for
+    /// the first time starts at Standard instead of inheriting it.
+    /// </summary>
+    internal static readonly string[] ComputerOnlySettings =
+    {
+        nameof(AppSettings.ArtistVideoQuality),
+        nameof(AppSettings.MusicVideoQuality),
     };
 
     private static void ApplyComputerSettings(AppSettings settings, JsonObject? slot)
     {
-        if (slot?[ComputerStore.SettingsKey] is not JsonObject local) return;
+        var own = slot?[ComputerStore.SettingsKey] as JsonObject;
+        var defaults = new Lazy<AppSettings>(() => new AppSettings());
+        foreach (var name in ComputerOnlySettings)
+        {
+            if (own?.ContainsKey(JsonNamingPolicy.CamelCase.ConvertName(name)) == true) continue;
+            var prop = typeof(AppSettings).GetProperty(name)!;
+            prop.SetValue(settings, prop.GetValue(defaults.Value));
+        }
+        if (own is not JsonObject local) return;
         foreach (var name in ComputerLocalSettings)
         {
             if (!local.TryGetPropertyValue(JsonNamingPolicy.CamelCase.ConvertName(name), out var node)) continue;
@@ -767,7 +907,7 @@ public class PersistenceService : IPersistenceService
                 if (result.Length == 0) result = raw;
                 continue;
             }
-            if (candidate.StartsWith(ProtectedPrefix, StringComparison.Ordinal))
+            if (SecretProtector.IsProtectedValue(candidate))
                 (unreadable ??= new()).Add(candidate);
         }
 

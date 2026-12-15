@@ -1,4 +1,5 @@
 using Noctis.Helpers;
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using Noctis.Models;
 
@@ -121,62 +122,103 @@ public static partial class ExistingLyricsLoader
     /// <summary>
     /// <see cref="DetectFormat"/> for a whole list, in order. Each folder is listed once and
     /// its .elrc/.lrc names kept in a set, so a library-wide pass costs one directory
-    /// enumeration per folder instead of six <c>File.Exists</c> probes per track. Sidecar
-    /// text and stored lyrics are still read per track, so call this off the UI thread.
+    /// enumeration per folder instead of six <c>File.Exists</c> probes per track. A sidecar is
+    /// read once per session while its size and write time stay the same (see
+    /// <see cref="SidecarFormats"/>); stored lyrics are still read per track, so call this off the UI thread.
     /// </summary>
     public static IReadOnlyList<LyricsFormat> DetectFormats(IReadOnlyList<Track> tracks, CancellationToken ct = default)
+        => DetectFormats(tracks, ct, null);
+
+    /// <summary>
+    /// <see cref="DetectFormats(IReadOnlyList{Track}, CancellationToken)"/> that reports each
+    /// track's format as soon as it is known (index, format), in order, on the scanning thread.
+    /// A cold pass over a hard drive is nearly all disk wait (measured 35 s for 7,212 songs and
+    /// 6,557 sidecars, 0.7 s warm), so the Lyrics Studio page picks its queue from the first answers.
+    /// </summary>
+    public static IReadOnlyList<LyricsFormat> DetectFormats(IReadOnlyList<Track> tracks, CancellationToken ct,
+        Action<int, LyricsFormat>? detected)
     {
         var result = new LyricsFormat[tracks.Count];
-        var byDir = new Dictionary<string, Dictionary<string, string>?>(StringComparer.OrdinalIgnoreCase);
+        var byDir = new Dictionary<string, Dictionary<string, FileInfo>?>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < tracks.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             var track = tracks[i];
             var path = track.FilePath;
-            string? dir = null, stem = null;
+            string? stem = null;
+            IReadOnlyList<string> dirs = Array.Empty<string>();
             if (!string.IsNullOrWhiteSpace(path))
             {
-                try { dir = System.IO.Path.GetDirectoryName(path); stem = System.IO.Path.GetFileNameWithoutExtension(path); }
+                try { dirs = LyricsSidecarLocator.SearchDirectories(path); stem = System.IO.Path.GetFileNameWithoutExtension(path); }
                 catch { /* malformed path: fall through to stored lyrics */ }
             }
-            if (!string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(stem))
+            var found = false;
+            if (!string.IsNullOrEmpty(stem))
             {
-                if (!byDir.TryGetValue(dir, out var sidecars))
-                    byDir[dir] = sidecars = ListSidecars(dir);
-                if (sidecars is not null && TryDetectSidecar(sidecars, stem, out var timed))
-                { result[i] = timed; continue; }
+                foreach (var dir in dirs)
+                {
+                    if (!byDir.TryGetValue(dir, out var sidecars))
+                        byDir[dir] = sidecars = ListSidecars(dir);
+                    if (sidecars is not null && TryDetectSidecar(sidecars, stem, out var timed))
+                    { result[i] = timed; detected?.Invoke(i, timed); found = true; break; }
+                }
             }
+            if (found) continue;
             result[i] = LyricsFormatDetector.Detect(track.Lyrics, track.SyncedLyrics);
+            detected?.Invoke(i, result[i]);
         }
         return result;
     }
 
-    private static bool TryDetectSidecar(Dictionary<string, string> sidecars, string stem, out LyricsFormat format)
+    private static bool TryDetectSidecar(Dictionary<string, FileInfo> sidecars, string stem, out LyricsFormat format)
     {
-        if (sidecars.TryGetValue(stem + ".ttml", out var ttml) && TtmlFormat(ttml) is { } tf) { format = tf; return true; }
+        if (sidecars.TryGetValue(stem + ".ttml", out var ttml) && SidecarFormat(ttml, isTtml: true) is { } tf) { format = tf; return true; }
         foreach (var ext in new[] { ".elrc", ".lrc" })
         {
-            if (!sidecars.TryGetValue(stem + ext, out var file) || !TryRead(file, out var text)) continue;
-            var f = LyricsFormatDetector.Detect(null, text);
-            if (f is LyricsFormat.Elrc or LyricsFormat.Lrc) { format = f; return true; }
+            if (sidecars.TryGetValue(stem + ext, out var file) && SidecarFormat(file, isTtml: false) is { } f) { format = f; return true; }
         }
         format = LyricsFormat.None;
         return false;
     }
 
-    /// <summary>Case-insensitive "stem.ext" → full path for every .lrc/.elrc/.ttml in <paramref name="dir"/>; null when the folder can't be listed.</summary>
-    private static Dictionary<string, string>? ListSidecars(string dir)
+    /// <summary>
+    /// Each sidecar's timing (null: no timed lines) by full path, with the size and write time
+    /// it had when read. On a hard drive the library-wide pass was nearly all sidecar reads
+    /// (measured 28 s cold for 6,557 files, one seek each, against 65 ms to list their 1,687
+    /// folders), and Windows dropped them from its cache within minutes, so every Lyrics Studio
+    /// visit after a library change paid it again. The folder listing hands over size and write
+    /// time for free; a file is read again only when either changed.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime Written, LyricsFormat? Format)> SidecarFormats =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static LyricsFormat? SidecarFormat(FileInfo file, bool isTtml)
+    {
+        if (SidecarFormats.TryGetValue(file.FullName, out var known)
+            && known.Length == file.Length && known.Written == file.LastWriteTimeUtc)
+            return known.Format;
+        // An unreadable file (locked mid-write) is not remembered: the next pass reads it again.
+        if (!TryRead(file.FullName, out var text)) return null;
+        LyricsFormat? format = isTtml ? TtmlTextFormat(text) : LyricsFormatDetector.Detect(null, text);
+        if (format is not (LyricsFormat.Elrc or LyricsFormat.Lrc)) format = null;
+        SidecarFormats[file.FullName] = (file.Length, file.LastWriteTimeUtc, format);
+        return format;
+    }
+
+    /// <summary>Case-insensitive "stem.ext" → file (with the listing's size and write time) for every .lrc/.elrc/.ttml in <paramref name="dir"/>; null when the folder can't be listed.</summary>
+    private static Dictionary<string, FileInfo>? ListSidecars(string dir)
     {
         try
         {
-            if (!Directory.Exists(dir)) return null;
-            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in Directory.EnumerateFiles(dir))
+            var folder = new DirectoryInfo(dir);
+            if (!folder.Exists) return null;
+            var map = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in folder.EnumerateFiles())
             {
-                var ext = System.IO.Path.GetExtension(file);
+                var ext = file.Extension;
                 if (ext.Equals(".lrc", StringComparison.OrdinalIgnoreCase) || ext.Equals(".elrc", StringComparison.OrdinalIgnoreCase)
                     || ext.Equals(".ttml", StringComparison.OrdinalIgnoreCase))
-                    map.TryAdd(System.IO.Path.GetFileName(file), file);
+                    map.TryAdd(file.Name, file);
             }
             return map;
         }
@@ -184,9 +226,10 @@ public static partial class ExistingLyricsLoader
     }
 
     /// <summary>A .ttml sidecar's timing as the lyrics page reads it: word spans → word timings (Elrc), timed lines → Lrc; null when unreadable or untimed.</summary>
-    private static LyricsFormat? TtmlFormat(string file)
+    private static LyricsFormat? TtmlFormat(string file) => TryRead(file, out var text) ? TtmlTextFormat(text) : null;
+
+    private static LyricsFormat? TtmlTextFormat(string text)
     {
-        if (!TryRead(file, out var text)) return null;
         var (lines, _) = TtmlParser.Parse(text);
         if (lines is not { Count: > 0 }) return null;
         if (lines.Any(l => l.Words is { Count: > 0 })) return LyricsFormat.Elrc;
@@ -195,10 +238,10 @@ public static partial class ExistingLyricsLoader
 
     public static string? FindSidecar(string trackFilePath, string[] extensions)
     {
-        var dir = System.IO.Path.GetDirectoryName(trackFilePath);
         var stem = System.IO.Path.GetFileNameWithoutExtension(trackFilePath);
-        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(stem)) return null;
+        if (string.IsNullOrEmpty(stem)) return null;
         foreach (var ext in extensions)
+        foreach (var dir in LyricsSidecarLocator.SearchDirectories(trackFilePath))
         {
             var candidate = System.IO.Path.Combine(dir, stem + ext);
             if (File.Exists(candidate)) return candidate;
@@ -210,8 +253,11 @@ public static partial class ExistingLyricsLoader
 
     /// <summary>
     /// LRC or enhanced LRC text → aligned lines. Word tags become words; a line without word
-    /// tags keeps an empty word list so it stays line-level until it is upgraded. Header tags
-    /// and empty end-marker lines are dropped; lines come back in time order, file order kept
+    /// tags keeps an empty word list so it stays line-level until it is upgraded. Header tags are
+    /// dropped; an empty timed line (a break or end marker) is no line but rides on the line after
+    /// it (<see cref="AlignedLine.BlankBefore"/>), or the last line when none follows
+    /// (<see cref="AlignedLine.BlankAfter"/>), as on the lyrics page (LrcParser), so a save writes
+    /// it back and a line-level line ends there; lines come back in time order, file order kept
     /// among lines sharing a start. Plain lines sharing a line's start in its voice (romaji,
     /// translation — GitHub #116) become its <see cref="AlignedLine.Companions"/>, by the
     /// lyrics page's rule (<see cref="LrcParser"/>): word-timed or other-voice lines stay sung.
@@ -226,7 +272,8 @@ public static partial class ExistingLyricsLoader
         var rows = text.TrimStart('﻿').Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         // The page shows the song by the offset, so the Studio times and saves it there too: read
         // bare, every line was 0.5 s off the page for "[offset:+500]", and a save moved them.
-        var offset = TimeSpan.FromMilliseconds(LrcParser.ParseLrcOffsetMilliseconds(rows));
+        var offset = TimeSpan.FromMilliseconds(LrcParser.OffsetShiftMilliseconds(rows));
+        var blanks = new List<TimeSpan>();
         foreach (var rawLine in rows)
         {
             var line = rawLine.Trim();
@@ -261,7 +308,11 @@ public static partial class ExistingLyricsLoader
             var (body, voice) = EnhancedLrcParser.StripVoiceMarker(rest);
             if (stamps.Count == 1) body = EnhancedLrcParser.TagLeadingText(body, stamps[0]);
             var (plain, words) = EnhancedLrcParser.ParseLine(body);
-            if (string.IsNullOrWhiteSpace(plain)) continue;
+            if (string.IsNullOrWhiteSpace(plain))
+            {
+                foreach (var s in stamps) blanks.Add(Shift(s, offset));
+                continue;
+            }
             // Word times are absolute, so they only make sense on a single-stamp line.
             var lineWords = stamps.Count == 1 ? Shifted(words, offset) : null;
             foreach (var s in stamps) raw.Add((Shift(s, offset), plain.Trim(), lineWords, voice, null));
@@ -269,12 +320,14 @@ public static partial class ExistingLyricsLoader
         // Stable: List.Sort reordered lines sharing a start once a file passed 16 lines.
         raw = raw.OrderBy(r => r.Start).ToList();
         var companions = GroupCompanions(raw);
+        var (blankBefore, blankAfter) = PlaceBlanks(raw, blanks);
 
         var result = new List<AlignedLine>(raw.Count);
         for (var i = 0; i < raw.Count; i++)
         {
             var (start, plain, words, voice, background) = raw[i];
-            var nextStart = i + 1 < raw.Count ? raw[i + 1].Start : (TimeSpan?)null;
+            // A line-level line runs until singing stopped: the empty line after it, else the next line.
+            var nextStart = i + 1 < raw.Count ? blankBefore[i + 1] ?? raw[i + 1].Start : blankAfter;
             var aligned = new List<AlignedWord>();
             if (words is { Count: > 0 })
             {
@@ -296,9 +349,35 @@ public static partial class ExistingLyricsLoader
                 Companions = companions[i],
                 Voice = voice,
                 Background = background,
+                BlankBefore = blankBefore[i],
+                BlankAfter = i == raw.Count - 1 ? blankAfter : null,
             });
         }
         return result;
+    }
+
+    /// <summary>
+    /// Each empty timed line on the first line after it, by the lyrics page's rule
+    /// (LrcParser.AttachBlankLines): one at a line's own time means nothing, of several in one
+    /// gap the earliest is kept, and one after every line is the last line's trailing end marker.
+    /// </summary>
+    private static (TimeSpan?[] Before, TimeSpan? After) PlaceBlanks(
+        List<(TimeSpan Start, string Text, List<WordTiming>? Words, LyricVoice Voice, List<AlignedWord>? Background)> raw,
+        List<TimeSpan> blanks)
+    {
+        var before = new TimeSpan?[raw.Count];
+        TimeSpan? after = null;
+        if (raw.Count == 0 || blanks.Count == 0) return (before, after);
+        blanks.Sort();
+        var li = 0;
+        foreach (var blank in blanks)
+        {
+            while (li < raw.Count && raw[li].Start < blank) li++;
+            if (li >= raw.Count) { after ??= blank; break; }
+            if (raw[li].Start == blank || before[li].HasValue) continue;
+            before[li] = blank;
+        }
+        return (before, after);
     }
 
     /// <summary>

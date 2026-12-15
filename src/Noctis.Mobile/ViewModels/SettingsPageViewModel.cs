@@ -678,6 +678,24 @@ public sealed partial class SettingsPageViewModel : MobilePage
 
     public string SongRowsRowName => Named(Loc.T("Mobile.Settings.SongRows"), Shell.SongRowMarkLabel);
 
+    /// <summary>Settings › Library › Scan Library: Every Start, Daily, Weekly or Manual Only on the
+    /// glass menu (LibraryViewModel.ScanSchedule). Rescan Library scans whatever is picked.</summary>
+    [RelayCommand]
+    private void ShowScanScheduleMenu()
+    {
+        var items = Enum.GetValues<ScanSchedule>()
+            .Select(s => new OptionsMenuItem(Shell, ScanScheduleName(s), Shell.Library.ScanSchedule == s, () => Shell.Library.SetScanSchedule(s)))
+            .ToList();
+        Shell.ShowOptions(OptionsMenuViewModel.ForItems(items));
+    }
+
+    internal static string ScanScheduleName(ScanSchedule schedule) => Loc.T("Mobile.Settings.ScanSchedule." + schedule);
+
+    /// <summary>The Scan Library row's value ("Every Start").</summary>
+    public string ScanScheduleValue => ScanScheduleName(Shell.Library.ScanSchedule);
+
+    public string ScanScheduleRowName => Named(Loc.T("Mobile.Settings.ScanSchedule"), ScanScheduleValue);
+
 
     // ── Lyrics ──
 
@@ -944,15 +962,13 @@ public sealed partial class SettingsPageViewModel : MobilePage
     /// the lines about the computer only where there is an account.</summary>
     public IReadOnlyList<string> WhatsNewItems => new[]
     {
-        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.RemoteHome") : null,
-        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.Downloads") : null,
-        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.Deluxe") : null,
-        Loc.T("Mobile.WhatsNew.Looks"),
-        Loc.T("Mobile.WhatsNew.Listening"),
+        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.PlayOnComputer") : null,
+        Shell.HasAccount ? Loc.T("Mobile.WhatsNew.PlaylistSync") : null,
+        Loc.T("Mobile.WhatsNew.AnimatedCovers"),
+        Loc.T("Mobile.WhatsNew.Stats"),
+        Loc.T("Mobile.WhatsNew.Lyrics"),
         Loc.T("Mobile.WhatsNew.Library"),
-        Loc.T("Mobile.WhatsNew.History"),
-        Loc.T("Mobile.WhatsNew.HomeSearch"),
-        Loc.T("Mobile.WhatsNew.Arabic"),
+        Loc.T("Mobile.WhatsNew.Artist"),
         Loc.T("Mobile.WhatsNew.Fixes"),
     }.OfType<string>().ToArray();
 
@@ -1376,6 +1392,10 @@ public sealed partial class SettingsPageViewModel : MobilePage
             case nameof(LibraryViewModel.LastScanLocal):
                 OnPropertyChanged(nameof(RescanSubtitle));
                 OnPropertyChanged(nameof(RescanRowName));
+                break;
+            case nameof(LibraryViewModel.ScanSchedule):
+                OnPropertyChanged(nameof(ScanScheduleValue));
+                OnPropertyChanged(nameof(ScanScheduleRowName));
                 break;
             // A scan stopped on a dead grant: ask each folder again whether it is readable.
             case nameof(LibraryViewModel.NeedsReconnect):

@@ -26,15 +26,16 @@ public enum MiniPlayerForm
     Sleeve,
 }
 
-/// <summary>Which bottom-sheet layer is open over the card ("…" menu actions).</summary>
-public enum MiniDrawer { None, Search, Queue, Volume }
+/// <summary>Which bottom-sheet layer is open under the card ("…" menu actions). Volume is
+/// not a layer: it is the "…" menu's own slider (12-10).</summary>
+public enum MiniDrawer { None, Search, Queue }
 
 /// <summary>
 /// State for the resizable Liqoria-style mini player: exposes the shared player /
 /// lyrics / settings ViewModels, derives the window's form factor from its size,
 /// and owns the bottom-sheet layers (library search, queue, volume).
 /// </summary>
-public partial class MiniPlayerViewModel : ViewModelBase
+public partial class MiniPlayerViewModel : ViewModelBase, IDisposable
 {
     private readonly ILibraryService _library;
 
@@ -50,49 +51,110 @@ public partial class MiniPlayerViewModel : ViewModelBase
         Settings = settings;
         _library = library;
 
+        // Every handler below is a named method, released in Dispose: a mini player VM is
+        // made per open (MainWindowViewModel.CreateMiniPlayerViewModel), and the player,
+        // lyrics, settings and Loc all outlive it. As lambdas they kept every closed mini
+        // player's VM alive, and one closed with the Queue open kept rebuilding its rows on
+        // every queue edit.
         // Lyrics empty-state for the lyrics form (either tab may hold the lines).
-        Lyrics.LyricLines.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasNoLyrics));
-        Lyrics.UnsyncedLines.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasNoLyrics));
+        Lyrics.LyricLines.CollectionChanged += OnLyricLinesChanged;
+        Lyrics.UnsyncedLines.CollectionChanged += OnLyricLinesChanged;
 
         // Queue preview follows live queue edits, but only while its layer is open: Up Next,
         // the played songs (GitHub #124) and the Keep Played Songs setting.
-        Player.UpNext.CollectionChanged += (_, _) => ScheduleQueueRefresh();
-        Player.PlayedTracks.CollectionChanged += (_, _) => ScheduleQueueRefresh();
-        Player.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(PlayerViewModel.ShowPlayedInQueue))
-                ScheduleQueueRefresh();
-        };
+        Player.UpNext.CollectionChanged += OnQueueChanged;
+        Player.PlayedTracks.CollectionChanged += OnQueueChanged;
+        Player.PropertyChanged += OnPlayerPropertyChanged;
 
         // The design picker (Settings ▸ Appearance) drives the form while a fixed design
         // is selected; the window follows Form the same way it follows a size change.
-        Settings.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(SettingsViewModel.MiniPlayerStyle))
-                ApplyStyle(resizeWindow: true);
-        };
+        Settings.PropertyChanged += OnSettingsPropertyChanged;
         if (StyleForm is { } styled)
             Form = styled;
 
-        _isPinned = CanPin && Settings.MiniPlayerPinned;
+        // Where the platform cannot do the stored layer, always on top (MiniPlayerLayers).
+        _layer = MiniPlayerLayers.Effective(Settings.MiniPlayerLayerMode);
+        // The stored pin stays as it was under another layer: back on top, it applies again.
+        _isPinned = MiniPlayerPin.IsSupported && Settings.MiniPlayerPinned;
+
+        // Full Artwork is a mode the user chose, so it comes back with the size it was left at
+        // (that size alone would read as the lyrics split or a card).
+        _isFullArtworkMode = Settings.MiniPlayerFullArtwork;
+        if (IsFullArtworkActive)
+            Form = MiniPlayerForm.LargeIcon;
+        // Lyrics below comes back the same way (a fixed design opens as itself).
+        _isLyricsBelowMode = Settings.MiniPlayerLyricsBelow && !IsStyleLocked && !IsFullArtworkMode;
+        if (_isLyricsBelowMode)
+            Form = MiniPlayerForm.Lyrics;
 
         // Code-built labels re-read on a language switch, as the {loc:T} ones do.
-        Noctis.Localization.Loc.Instance.CultureChanged += (_, _) =>
+        Noctis.Localization.Loc.Instance.CultureChanged += OnCultureChanged;
+    }
+
+    private void OnLyricLinesChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+        => OnPropertyChanged(nameof(HasNoLyrics));
+
+    private void OnQueueChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+        => ScheduleQueueRefresh();
+
+    private void OnPlayerPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
         {
-            OnPropertyChanged(nameof(LyricsMenuLabel));
-            OnPropertyChanged(nameof(PinMenuLabel));
-        };
+            case nameof(PlayerViewModel.ShowPlayedInQueue):
+                ScheduleQueueRefresh();
+                break;
+        }
+    }
+
+    private void OnSettingsPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SettingsViewModel.MiniPlayerStyle))
+            ApplyStyle(resizeWindow: true);
+    }
+
+    private void OnCultureChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(LyricsMenuLabel));
+        OnPropertyChanged(nameof(LyricsShapeMenuLabel));
+        OnPropertyChanged(nameof(PinMenuLabel));
+    }
+
+    private bool _disposed;
+
+    /// <summary>Releases the long-lived sources' handlers and stops the timers (the window
+    /// is closed; MainWindow calls this from its Closed handler).</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Lyrics.LyricLines.CollectionChanged -= OnLyricLinesChanged;
+        Lyrics.UnsyncedLines.CollectionChanged -= OnLyricLinesChanged;
+        Player.UpNext.CollectionChanged -= OnQueueChanged;
+        Player.PlayedTracks.CollectionChanged -= OnQueueChanged;
+        Player.PropertyChanged -= OnPlayerPropertyChanged;
+        Settings.PropertyChanged -= OnSettingsPropertyChanged;
+        Noctis.Localization.Loc.Instance.CultureChanged -= OnCultureChanged;
+        _searchDebounce?.Stop();
+        _searchDebounce = null;
+        FormResizeRequested = null;
+        FullArtworkResizeRequested = null;
+        LyricsBelowResizeRequested = null;
     }
 
     // ── Pin (Windows): survive Show desktop / Minimize all, stay above games ──
 
-    /// <summary>The pin exists only where it does something (see <see cref="MiniPlayerPin"/>).</summary>
-    public bool CanPin => MiniPlayerPin.IsSupported;
+    /// <summary>The pin exists only where it does something (see <see cref="MiniPlayerPin"/>),
+    /// and only always on top: it is what keeps the window on top.</summary>
+    public bool CanPin => MiniPlayerPin.IsSupported && Layer == MiniPlayerLayer.OnTop;
+
+    /// <summary>Pinned and on top: what the window applies.</summary>
+    public bool IsPinActive => IsPinned && CanPin;
 
     /// <summary>Pinned: the window drops its minimize box and re-asserts always-on-top on
     /// every foreground change (the window applies it). Persisted like the placement.</summary>
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(PinMenuLabel))]
+    [NotifyPropertyChangedFor(nameof(PinMenuLabel), nameof(IsPinActive))]
     private bool _isPinned;
 
     partial void OnIsPinnedChanged(bool value) => Settings.SetMiniPlayerPinned(value);
@@ -104,6 +166,33 @@ public partial class MiniPlayerViewModel : ViewModelBase
     private void TogglePin()
     {
         if (CanPin) IsPinned = !IsPinned;
+    }
+
+    // ── Window layer (GitHub #272): always on top, a normal window, or on the desktop ──
+
+    /// <summary>Where the window sits among the others; the window applies it
+    /// (<see cref="MiniPlayerLayers"/>). Persisted like the pin.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanPin), nameof(IsPinActive), nameof(IsLayerOnTop),
+        nameof(IsLayerNormal), nameof(IsLayerDesktop))]
+    private MiniPlayerLayer _layer;
+
+    partial void OnLayerChanged(MiniPlayerLayer value) => Settings.SetMiniPlayerLayer(value);
+
+    public bool IsLayerOnTop => Layer == MiniPlayerLayer.OnTop;
+    public bool IsLayerNormal => Layer == MiniPlayerLayer.Normal;
+    public bool IsLayerDesktop => Layer == MiniPlayerLayer.Desktop;
+
+    /// <summary>The Desktop choice is offered only where it works (not on macOS).</summary>
+    public bool CanUseDesktopLayer => MiniPlayerLayers.IsSupported(MiniPlayerLayer.Desktop);
+
+    /// <summary>"…" menu ▸ the layer segment.</summary>
+    [RelayCommand]
+    private void SetLayer(string name)
+    {
+        var layer = MiniPlayerLayerSettings.Parse(name);
+        if (!MiniPlayerLayers.IsSupported(layer)) return;
+        Layer = layer;
     }
 
     // ── Fixed designs (Settings ▸ Mini Player Design) ──
@@ -153,6 +242,9 @@ public partial class MiniPlayerViewModel : ViewModelBase
         OnPropertyChanged(nameof(Style));
         OnPropertyChanged(nameof(IsStyleLocked));
         OnPropertyChanged(nameof(ShowFullArtworkMenuItem));
+        // Before the resize below: the window's size limits follow it (a design keeps the
+        // classic ones, Full Artwork coming back opens them again).
+        OnPropertyChanged(nameof(IsFullArtworkActive));
         if (Drawer != MiniDrawer.None) Drawer = MiniDrawer.None;
         if (StyleForm is { } styled)
         {
@@ -163,8 +255,11 @@ public partial class MiniPlayerViewModel : ViewModelBase
             Form = styled;
             return;
         }
-        // Back to Classic: the form the design replaced, else whatever the size says.
-        var classic = _formBeforeDesign ?? ComputeForm(_lastWidth, _lastHeight);
+        // Back to Classic: the form the design replaced, else whatever the size says
+        // (Full Artwork, a mode, says itself).
+        var classic = IsFullArtworkMode
+            ? MiniPlayerForm.LargeIcon
+            : _formBeforeDesign ?? ComputeForm(_lastWidth, _lastHeight);
         _formBeforeDesign = null;
         if (resizeWindow) FormResizeRequested?.Invoke(classic);
         Form = classic;
@@ -178,8 +273,8 @@ public partial class MiniPlayerViewModel : ViewModelBase
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsIconForm), nameof(IsBarForm), nameof(IsCardForm),
         nameof(IsLargeIconForm), nameof(IsLyricsForm), nameof(IsPillForm), nameof(IsSleeveForm),
-        nameof(IsDesignForm), nameof(SupportsDrawer), nameof(ShowVolumeMenuItem), nameof(LyricsMenuLabel),
-        nameof(ShowFullArtworkMenuItem))]
+        nameof(IsDesignForm), nameof(SupportsDrawer), nameof(LyricsMenuLabel),
+        nameof(ShowFullArtworkMenuItem), nameof(IsLyricsBelow), nameof(LyricsShapeMenuLabel))]
     private MiniPlayerForm _form = MiniPlayerForm.Bar;
 
     public bool IsIconForm => Form == MiniPlayerForm.Icon;
@@ -193,12 +288,15 @@ public partial class MiniPlayerViewModel : ViewModelBase
     /// forms show as a button.</summary>
     public bool IsDesignForm => Form is MiniPlayerForm.Pill or MiniPlayerForm.Sleeve;
 
+    partial void OnFormChanged(MiniPlayerForm value)
+    {
+        // Lyrics below lives only in the lyrics form (a design or Full Artwork took over).
+        if (value != MiniPlayerForm.Lyrics && IsLyricsBelowMode) IsLyricsBelowMode = false;
+    }
+
     /// <summary>Bottom-sheet layers exist on every form with a "…" menu (not the tiny icon).
     /// Under a fixed design the sheet paints its own dark ground (see SyncChrome).</summary>
     public bool SupportsDrawer => Form is not MiniPlayerForm.Icon;
-
-    /// <summary>The "…" menu's Volume item: needs a drawer, and the large icon has its own bar.</summary>
-    public bool ShowVolumeMenuItem => SupportsDrawer && !IsLargeIconForm;
 
     /// <summary>Dead-band applied to the current form's thresholds during a live resize, in
     /// pixels and in aspect ratio. Without it a drag creeping along a boundary re-crosses it
@@ -246,6 +344,20 @@ public partial class MiniPlayerViewModel : ViewModelBase
         // A fixed design keeps its form whatever the window does; Lyrics opened from a
         // design is handed back explicitly by ToggleLyricsForm.
         if (IsStyleLocked) return;
+        // Lyrics below keeps its form at any size too (the window's limits keep it usable).
+        if (IsLyricsBelowMode)
+        {
+            Form = MiniPlayerForm.Lyrics;
+            return;
+        }
+        // Full Artwork keeps its form at any size: growing the window was what turned the
+        // cover into the lyrics split (Discord 12-04, Mantis), and a tiling window manager
+        // sizes the window itself.
+        if (IsFullArtworkMode)
+        {
+            Form = MiniPlayerForm.LargeIcon;
+            return;
+        }
 
         var next = ComputeForm(width, height, Form, FormHysteresisPx, FormHysteresisRatio);
         if (next == Form) return;
@@ -258,19 +370,58 @@ public partial class MiniPlayerViewModel : ViewModelBase
     }
 
     /// <summary>Canonical size for a form, used when a menu action jumps straight to it.
-    /// Proportions follow the iOS Live-Activity references: the Bar is chunkier than a
-    /// strip (~2.2:1) and the Lyrics split is closer to 1.55:1 so the flow gets more
-    /// vertical room. Each size must still land in its own form through ComputeForm.</summary>
+    /// The Bar and the Pill are one row since 12-10 (design B); the Lyrics split is closer to
+    /// 1.55:1 so the flow gets more vertical room. Each size must still land in its own form
+    /// through ComputeForm.</summary>
     public static (double Width, double Height) CanonicalSize(MiniPlayerForm form) => form switch
     {
         MiniPlayerForm.Icon => (176, 176),
-        MiniPlayerForm.Bar => (420, 188),
+        MiniPlayerForm.Bar => (400, 84),
         MiniPlayerForm.LargeIcon => (340, 520),
         MiniPlayerForm.Lyrics => (640, 412),
-        MiniPlayerForm.Pill => (352, 140),
-        MiniPlayerForm.Sleeve => (340, 372),
+        MiniPlayerForm.Pill => (380, 84),
+        MiniPlayerForm.Sleeve => (340, 344),
         _ => (340, 432),
     };
+
+    /// <summary>Size Full Artwork opens at the first time in a session: the cover square, its
+    /// controls over the lower part on hover. Any size from there is the user's.</summary>
+    public static (double Width, double Height) FullArtworkSize => (400, 400);
+
+    /// <summary>Least size in Full Artwork: the controls row still fits (the transport
+    /// drops shuffle / repeat below ~194 px, as on every form).</summary>
+    public const double FullArtworkMinSize = 240;
+
+    /// <summary>Least size of the lyrics split opened from a fixed design (where the size no
+    /// longer picks the form): the smallest the classic split reaches, ComputeForm's lyrics
+    /// region less its dead-band. Below it the art column (190 wide at least) took the whole
+    /// window: the lyrics column went to nothing and "…" / the time left fell off the edge.</summary>
+    public const double LyricsSplitMinWidth = 540 - FormHysteresisPx, LyricsSplitMinHeight = 320 - FormHysteresisPx;
+
+    /// <summary>Bounds of the controls' scale with Settings ▸ "Scale Controls With Window Size":
+    /// 0.8 keeps the 30 px round buttons at 24 px, 1.6 is the lyric text's own cap.</summary>
+    public const double ChromeScaleMin = 0.8, ChromeScaleMax = 1.6;
+
+    /// <summary>
+    /// Scale of the controls (title, buttons, seek and volume bars) in Full Artwork and the
+    /// lyrics forms (Discord 12-08: "the text and other ui elements also scale proportionally").
+    /// 1 at the mode's own default size (Full Artwork 400x400, the split 640x412, Lyrics below
+    /// 420x740), following the window's tighter side from there like the lyric text does, within
+    /// <see cref="ChromeScaleMin"/>..<see cref="ChromeScaleMax"/>, in 0.05 steps (a drag does not
+    /// re-lay the controls on every pixel). 1 with the setting off and on every other form.
+    /// </summary>
+    public static double ChromeScale(MiniPlayerForm form, bool fullArtwork, bool lyricsBelow,
+        double width, double height, bool scaleWithWindow)
+    {
+        if (!scaleWithWindow || !double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
+            return 1;
+        (double W, double H) reference;
+        if (form == MiniPlayerForm.Lyrics) reference = lyricsBelow ? LyricsBelowSize : CanonicalSize(MiniPlayerForm.Lyrics);
+        else if (form == MiniPlayerForm.LargeIcon && fullArtwork) reference = FullArtworkSize;
+        else return 1;
+        var scale = Math.Clamp(Math.Min(width / reference.W, height / reference.H), ChromeScaleMin, ChromeScaleMax);
+        return Math.Round(scale * 20) / 20;
+    }
 
     /// <summary>Raised when a menu action wants the window resized into a specific form.</summary>
     public event Action<MiniPlayerForm>? FormResizeRequested;
@@ -288,6 +439,14 @@ public partial class MiniPlayerViewModel : ViewModelBase
     {
         if (IsLyricsForm)
         {
+            // Lyrics opened from Full Artwork hand the full cover back, not a small card
+            // (Discord 11-24, Mantis).
+            if (_fullArtworkBeforeLyrics && !IsStyleLocked)
+            {
+                _fullArtworkBeforeLyrics = false;
+                EnterFullArtwork();
+                return;
+            }
             // Icon has no "…" menu, so it can't be the form we came from; Lyrics itself
             // would be a no-op. Card is the neutral fallback either way — unless a fixed
             // design is selected, which always takes the window back.
@@ -301,43 +460,192 @@ public partial class MiniPlayerViewModel : ViewModelBase
         }
 
         _formBeforeLyrics = Form;
+        _fullArtworkBeforeLyrics = IsFullArtworkActive;
+        // Resize first (the window captures the size being left), then let the size decide again.
         FormResizeRequested?.Invoke(MiniPlayerForm.Lyrics);
+        if (_fullArtworkBeforeLyrics)
+        {
+            IsFullArtworkMode = false;
+            if (double.IsFinite(_lastWidth) && double.IsFinite(_lastHeight))
+                UpdateFromSize(_lastWidth, _lastHeight);
+        }
         if (IsStyleLocked) Form = MiniPlayerForm.Lyrics;
     }
 
-    /// <summary>"…" menu ▸ Full Artwork: the tall artwork card (LargeIcon), otherwise reached
-    /// only by dragging the window tall. From the lyrics split it hides the lyrics and keeps the
-    /// full-height cover with its controls (Discord 11-24, Mantis: Hide Lyrics went back to the
-    /// small card). Classic only: a fixed design keeps its own form.</summary>
-    public bool ShowFullArtworkMenuItem => !IsLargeIconForm && !IsStyleLocked;
+    // ── Lyrics below (GitHub #272) ──
+    // The lyrics split with its columns stacked: the controls on top, the synced lyrics in a tall
+    // panel below (the same lyric list, scroller and empty state as the split; the window only
+    // rearranges LyricsFormRoot). A mode like Full Artwork: resizing never picks another form,
+    // the window has its own size limits and its own remembered size, and it comes back after
+    // a restart. "…" ▸ Lyrics below / Lyrics beside switches shape; Hide Lyrics leaves it.
+
+    /// <summary>Lyrics below is on (persisted per computer with its size). Held through the glide
+    /// out of it, so the window never passes through the forms in between.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsLyricsBelow), nameof(LyricsShapeMenuLabel))]
+    private bool _isLyricsBelowMode;
+
+    partial void OnIsLyricsBelowModeChanged(bool value) => Settings.SetMiniPlayerLyricsBelow(value);
+
+    /// <summary>The lyrics form is showing in its stacked layout.</summary>
+    public bool IsLyricsBelow => IsLyricsBelowMode && IsLyricsForm;
+
+    /// <summary>The second lyrics row of the "…" menu names the other shape.</summary>
+    public string LyricsShapeMenuLabel => Noctis.Localization.Loc.T(IsLyricsBelow ? "MiniPlayer.LyricsBeside" : "MiniPlayer.LyricsBelow");
+
+    /// <summary>Size Lyrics below opens at the first time: the bar's width with the lyrics about
+    /// four of its heights below it (the issue's reference picture). Any size from there is the user's.</summary>
+    public static (double Width, double Height) LyricsBelowSize => (420, 740);
+
+    /// <summary>Least size in Lyrics below: the controls row keeps shuffle / repeat, and a few
+    /// lyric lines fit under the header.</summary>
+    public const double LyricsBelowMinWidth = 260, LyricsBelowMinHeight = 380;
+
+    /// <summary>Raised to glide into Lyrics below (true, the window captures the size being left)
+    /// or from it to the lyrics split (false; the window ends the mode when it lands).</summary>
+    public event Action<bool>? LyricsBelowResizeRequested;
 
     [RelayCommand]
-    private void ShowFullArtwork()
+    private void ToggleLyricsShape()
     {
-        if (!ShowFullArtworkMenuItem) return;
-        FormResizeRequested?.Invoke(MiniPlayerForm.LargeIcon);
+        if (IsLyricsBelow)
+        {
+            if (LyricsBelowResizeRequested is { } beside) beside(false);
+            else EndLyricsBelow();
+            return;
+        }
+
+        // From the split the way back stays what the split was opened from.
+        if (!IsLyricsForm)
+        {
+            _formBeforeLyrics = Form;
+            _fullArtworkBeforeLyrics = IsFullArtworkActive;
+        }
+        // Resize first, while Form still names the form being left.
+        LyricsBelowResizeRequested?.Invoke(true);
+        // On before Full Artwork goes off: the window's limits follow the mode that is on.
+        IsLyricsBelowMode = true;
+        if (IsFullArtworkActive) IsFullArtworkMode = false;
+        Form = MiniPlayerForm.Lyrics;
+        if (!SupportsDrawer && Drawer != MiniDrawer.None) Drawer = MiniDrawer.None;
+    }
+
+    /// <summary>Turns Lyrics below off (the window settles the form where its glide landed).</summary>
+    public void EndLyricsBelow() => IsLyricsBelowMode = false;
+
+    // ── Full Artwork ──
+    // A mode, not a size: the "…" item turns it on and off. While on, the window shows the
+    // whole cover at any size (the controls come up on hover), its size limits open up, and
+    // resizing never picks another form (Discord 12-04, Mantis: "make Full Artwork actually
+    // full artwork"; growing the window brought the lyrics split back). The tall card reached
+    // by dragging the window tall is still a size-driven form of its own, as before.
+
+    /// <summary>Full Artwork is on (persisted per computer with the mini player's size).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFullArtworkActive))]
+    private bool _isFullArtworkMode;
+
+    partial void OnIsFullArtworkModeChanged(bool value) => Settings.SetMiniPlayerFullArtwork(value);
+
+    /// <summary>The mode is on and showing: a fixed design keeps it for when Classic comes back.</summary>
+    public bool IsFullArtworkActive => IsFullArtworkMode && !IsStyleLocked;
+
+    /// <summary>Set when Lyrics was opened from Full Artwork, so Hide Lyrics returns to it.</summary>
+    private bool _fullArtworkBeforeLyrics;
+
+    /// <summary>"…" menu ▸ Full Artwork, in every classic form (the item shows its state).
+    /// A fixed design keeps its own form.</summary>
+    public bool ShowFullArtworkMenuItem => !IsStyleLocked;
+
+    /// <summary>Raised to enter (true) or leave (false) Full Artwork. Entering: the window
+    /// captures the size being left, opens its size limits and glides to the full cover.
+    /// Leaving: it glides back to that size and calls <see cref="EndFullArtwork"/> when it lands,
+    /// so the glide never passes through the forms in between.</summary>
+    public event Action<bool>? FullArtworkResizeRequested;
+
+    [RelayCommand]
+    private void ToggleFullArtwork()
+    {
+        if (IsStyleLocked) return;
+        if (!IsFullArtworkMode)
+        {
+            _fullArtworkBeforeLyrics = false;
+            EnterFullArtwork();
+            return;
+        }
+        if (FullArtworkResizeRequested is { } leave) leave(false);
+        else EndFullArtwork();
+    }
+
+    private void EnterFullArtwork()
+    {
+        // Resize first, while Form still names the form being left (the window keeps it with
+        // the size it hands back).
+        FullArtworkResizeRequested?.Invoke(true);
+        IsFullArtworkMode = true;
+        // Full Artwork takes the place of the lyrics (Form below ends Lyrics below too).
+        IsLyricsBelowMode = false;
+        Form = MiniPlayerForm.LargeIcon;
+        if (!SupportsDrawer && Drawer != MiniDrawer.None) Drawer = MiniDrawer.None;
+    }
+
+    /// <summary>Turns the mode off and lets the window's size pick the form again.</summary>
+    public void EndFullArtwork() => EndFullArtwork(_lastWidth, _lastHeight, null);
+
+    /// <summary>As <see cref="EndFullArtwork()"/>, at the size the window's glide landed on (the
+    /// last Resized can still carry the frame before it: a platform resize lands a frame late,
+    /// and from a large window that frame read as the lyrics split), settled with the resize band
+    /// of <paramref name="form"/>, the form that size was left in (a tall card at 549 wide is
+    /// still one, while the raw thresholds call it the lyrics split). Null: the raw thresholds.</summary>
+    public void EndFullArtwork(double width, double height, MiniPlayerForm? form)
+    {
+        if (!IsFullArtworkMode) return;
+        if (double.IsFinite(width) && double.IsFinite(height))
+        {
+            _lastWidth = width;
+            _lastHeight = height;
+        }
+        IsFullArtworkMode = false;
+        SettleForm(form ?? ComputeForm(_lastWidth, _lastHeight), _lastWidth, _lastHeight);
+    }
+
+    /// <summary>
+    /// A glide into <paramref name="form"/> landed at its size: that form's own resize band
+    /// decides (it is where the user left it). Per frame the form follows the size with the band
+    /// of the form being LEFT, and the lyrics split's reaches down to 530 wide: a card or tall
+    /// card left at 530-549 wide (its own band keeps it short of the split) came back from Hide
+    /// Lyrics at its size and stayed the lyrics split.
+    /// </summary>
+    public void SettleForm(MiniPlayerForm form, double width, double height)
+    {
+        if (double.IsFinite(width) && double.IsFinite(height))
+        {
+            _lastWidth = width;
+            _lastHeight = height;
+        }
+        if (IsStyleLocked || IsFullArtworkMode || IsLyricsBelowMode) return;
+        var next = ComputeForm(_lastWidth, _lastHeight, form, FormHysteresisPx, FormHysteresisRatio);
+        if (next == Form) return;
+        Form = next;
+        if (!SupportsDrawer && Drawer != MiniDrawer.None) Drawer = MiniDrawer.None;
     }
 
     // ── Bottom-sheet layers ──
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsDrawerOpen), nameof(IsSearchDrawer),
-        nameof(IsQueueDrawer), nameof(IsVolumeDrawer))]
+        nameof(IsQueueDrawer))]
     private MiniDrawer _drawer = MiniDrawer.None;
 
     public bool IsDrawerOpen => Drawer != MiniDrawer.None;
     public bool IsSearchDrawer => Drawer == MiniDrawer.Search;
     public bool IsQueueDrawer => Drawer == MiniDrawer.Queue;
-    public bool IsVolumeDrawer => Drawer == MiniDrawer.Volume;
 
     [RelayCommand]
     private void ToggleSearchDrawer() => Drawer = Drawer == MiniDrawer.Search ? MiniDrawer.None : MiniDrawer.Search;
 
     [RelayCommand]
     private void ToggleQueueDrawer() => Drawer = Drawer == MiniDrawer.Queue ? MiniDrawer.None : MiniDrawer.Queue;
-
-    [RelayCommand]
-    private void ToggleVolumeDrawer() => Drawer = Drawer == MiniDrawer.Volume ? MiniDrawer.None : MiniDrawer.Volume;
 
     [RelayCommand]
     private void CloseDrawer() => Drawer = MiniDrawer.None;

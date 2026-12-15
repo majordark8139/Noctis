@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 
 namespace Noctis.Services;
 
-public sealed class UpdateService
+public sealed class UpdateService : IReleaseNotesSource
 {
     // Fetch the recent releases list from the Windows 7 port repository
     private const string ReleaseUrl = "https://api.github.com/repos/majordark8139/Noctis/releases?per_page=10";
@@ -29,27 +29,26 @@ public sealed class UpdateService
     public static Version CurrentVersion =>
         Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0);
 
+    /// <summary>Formats a version for display, keeping a positive 4th revision component for hotfixes.</summary>
+    public static string FormatVersion(Version v)
+    {
+        var build = Math.Max(0, v.Build);
+        return v.Revision > 0
+            ? $"{v.Major}.{v.Minor}.{build}.{v.Revision}"
+            : $"{v.Major}.{v.Minor}.{build}";
+    }
+
     /// <summary>Current version formatted for display, e.g. "Version 1.1.1".</summary>
     /// <summary>Header lines for the session log: product + version, then install source.</summary>
     public static string DescribeBuild()
     {
-        var v = CurrentVersion;
-        var verStr = v.Revision > 0 ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}" : $"{v.Major}.{v.Minor}.{v.Build}";
+        var verStr = FormatVersion(CurrentVersion);
         return $"Noctis {verStr}" + (IsPrereleaseBuild ? " (pre-release)" : "")
              + $"\nInstall source: {Source}"
              + (MacRosetta.IsTranslated == true ? "\nRunning under Rosetta 2: Intel (x64) build on Apple Silicon" : "");
     }
 
-    public static string CurrentVersionDisplay
-    {
-        get
-        {
-            var v = CurrentVersion;
-            return v.Revision > 0
-                ? $"Version {v.Major}.{v.Minor}.{v.Build}.{v.Revision}"
-                : $"Version {v.Major}.{v.Minor}.{v.Build}";
-        }
-    }
+    public static string CurrentVersionDisplay => $"Version {FormatVersion(CurrentVersion)}";
 
     /// <summary>
     /// True when THIS installed build is a pre-release. Detected from the
@@ -252,12 +251,13 @@ public sealed class UpdateService
             return null;
 
         // Candidate releases newer than the current build, highest version first.
+        var normalizedCurrent = AutoUpdatePolicy.Normalize(CurrentVersion);
         var candidates = releases
             .Where(r => !r.Draft && !string.IsNullOrEmpty(r.TagName))
             .Where(r => includePrereleases || !r.Prerelease)
             .Select(r => (Release: r, Version: ParseTag(r.TagName!)))
-            .Where(x => x.Version is not null && x.Version > CurrentVersion)
-            .OrderByDescending(x => x.Version)
+            .Where(x => x.Version is not null && AutoUpdatePolicy.Normalize(x.Version) > normalizedCurrent)
+            .OrderByDescending(x => AutoUpdatePolicy.Normalize(x.Version))
             .ToList();
 
         if (candidates.Count == 0)
@@ -320,6 +320,48 @@ public sealed class UpdateService
         return new List<ReleaseListItem>(items);
     }
 
+    /// <summary>
+    /// One release's notes by tag (Settings › About › What's new). Null when GitHub has no
+    /// release with that tag (404: a dev build whose version isn't released yet); any other
+    /// failure (offline, rate limit) throws, as the update check does.
+    /// </summary>
+    public async Task<ReleaseNotesDocument?> GetReleaseNotesAsync(string tag, CancellationToken ct = default)
+    {
+        if (!AutoUpdatePolicy.IsSafeTag(tag)) return null;
+        if (await FetchReleaseByTagAsync("majordark8139/Noctis", tag, ct) is { } win7Doc)
+            return win7Doc;
+
+        if (await FetchReleaseByTagAsync("heartached/Noctis", tag, ct) is { } upstreamDoc)
+            return upstreamDoc;
+
+        // If running a 4-part Win7 hotfix tag (e.g. v1.8.0.1), fall back to the base 3-part upstream notes (v1.8.0).
+        if (ParseTag(tag) is { Revision: > 0 } parsed)
+        {
+            var baseTag = $"v{parsed.Major}.{parsed.Minor}.{Math.Max(0, parsed.Build)}";
+            if (!string.Equals(baseTag, tag, StringComparison.OrdinalIgnoreCase))
+                return await FetchReleaseByTagAsync("heartached/Noctis", baseTag, ct);
+        }
+
+        return null;
+    }
+
+    private async Task<ReleaseNotesDocument?> FetchReleaseByTagAsync(string ownerRepo, string tag, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"https://api.github.com/repos/{ownerRepo}/releases/tags/{Uri.EscapeDataString(tag)}");
+        request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+
+        using var response = await _http.SendAsync(request, ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+
+        var release = await HttpSafety.ReadJsonBoundedAsync<GitHubRelease>(response.Content, ct: ct);
+        if (release is null || release.Draft || string.IsNullOrEmpty(release.TagName)) return null;
+        return new ReleaseNotesDocument(release.TagName, release.PublishedAt, release.Body ?? "");
+    }
+
+    Task<ReleaseNotesDocument?> IReleaseNotesSource.FetchAsync(string tag, CancellationToken ct) => GetReleaseNotesAsync(tag, ct);
+
     private sealed record ReleaseListCache(System.Net.Http.Headers.EntityTagHeaderValue ETag, List<ReleaseListItem> Items);
     private volatile ReleaseListCache? _releaseListCache;
 
@@ -358,7 +400,7 @@ public sealed class UpdateService
             });
         }
 
-        return items.OrderByDescending(i => i.Version).ToList();
+        return items.OrderByDescending(i => AutoUpdatePolicy.Normalize(i.Version)).ToList();
     }
 
     /// <summary>
@@ -368,7 +410,7 @@ public sealed class UpdateService
     /// a pre-release — GitHub shows no badge then either.
     /// </summary>
     internal static ReleaseListItem? PickLatestRelease(IEnumerable<ReleaseListItem> releases) =>
-        releases.Where(r => !r.Info.IsPrerelease).MaxBy(r => r.Version);
+        releases.Where(r => !r.Info.IsPrerelease).MaxBy(r => AutoUpdatePolicy.Normalize(r.Version));
 
     /// <summary>
     /// Pulls the warning text out of a GitHub release body's "[!WARNING]" admonition
@@ -942,9 +984,9 @@ public sealed class UpdateService
         state.Pending = new PendingInstall
         {
             Tag = update.TagName,
-            FromVersion = CurrentVersion.ToString(3),
-            // Normalized: a two-part tag ("v2.0") parses with Build -1, and ToString(3) throws on it.
-            ToVersion = AutoUpdatePolicy.Normalize(update.Version).ToString(3),
+            FromVersion = FormatVersion(CurrentVersion),
+            // Normalized so two-part or four-part versions stay unambiguous across relaunch.
+            ToVersion = FormatVersion(AutoUpdatePolicy.Normalize(update.Version)),
             InstallerPath = installerPath,
             Sha256 = sha,
             IsPrerelease = update.IsPrerelease,
@@ -968,6 +1010,9 @@ public sealed class UpdateService
 
     /// <param name="modeOverride">Tests only; the app uses <see cref="AutoMode"/>, resolved only
     /// when something is queued so an ordinary launch pays for one missing-file check.</param>
+    /// <remarks>The user's switch is read from the settings.json next to <paramref name="store"/> (both
+    /// live in the data folder), before settings load: a queue must never outlive the switch (Discord
+    /// 11-26, "i made it off and its still auto updating"), whatever left it behind.</remarks>
     internal bool TryInstallPendingUpdateAtLaunch(bool hasFilesToOpen, AutoUpdateStore store, AutoUpdateMode? modeOverride = null)
     {
         try
@@ -976,10 +1021,13 @@ public sealed class UpdateService
             if (state?.Pending is not { } pending) return false;
 
             var mode = modeOverride ?? AutoMode;
+            // Missing file, missing key or a damaged file read as off.
+            var autoOn = PersistenceService.ReadBoolSettingAtLaunch(
+                Path.GetDirectoryName(store.FilePath)!, nameof(Noctis.Models.AppSettings.AutoInstallUpdates));
             var path = pending.InstallerPath;
             var owned = IsOwnedInstallerFile(path);
             var now = DateTimeOffset.UtcNow;
-            var action = AutoUpdatePolicy.DecideLaunchAction(pending, CurrentVersion, mode, hasFilesToOpen, owned, now, out var reason);
+            var action = AutoUpdatePolicy.DecideLaunchAction(pending, CurrentVersion, mode, autoOn, hasFilesToOpen, owned, now, out var reason);
 
             switch (action)
             {
@@ -990,14 +1038,14 @@ public sealed class UpdateService
                     state.Pending = null;
                     state.Failures = 0;
                     store.Save(state);
-                    DebugLog.Write("Updater", $"Auto-update: now running {CurrentVersion.ToString(3)} (from {pending.FromVersion}).");
+                    DebugLog.Write("Updater", $"Auto-update: now running {FormatVersion(CurrentVersion)} (from {pending.FromVersion}).");
                     return false;
 
                 case LaunchAction.Discard:
                     var exhausted = pending.LaunchAttempts >= AutoUpdatePolicy.MaxLaunchAttempts;
                     // A file that vanished (temp cleanup) counts as a failed download, so one that
                     // keeps vanishing ends up blocked instead of re-downloading after every launch.
-                    var vanished = !owned && mode != AutoUpdateMode.Off;
+                    var vanished = !owned && mode != AutoUpdateMode.Off && autoOn;
                     if (vanished) state = AutoUpdatePolicy.RecordDownloadFailure(state, pending.Tag, now, hard: false);
                     DiscardPending(store, state, pending, owned, reason, block: exhausted, notify: exhausted || (vanished && state.Blocked));
                     return false;
@@ -1028,7 +1076,7 @@ public sealed class UpdateService
             pending.LastLaunchUtc = now;
             store.Save(state);
             DebugLog.Write("Updater",
-                $"Auto-update: installing {pending.Tag} at launch (attempt {pending.LaunchAttempts}, from {CurrentVersion.ToString(3)}).");
+                $"Auto-update: installing {pending.Tag} at launch (attempt {pending.LaunchAttempts}, from {FormatVersion(CurrentVersion)}).");
 
             if (LaunchInstaller(path)) return true;
 

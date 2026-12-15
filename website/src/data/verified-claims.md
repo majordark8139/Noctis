@@ -54,9 +54,10 @@ FLAC, ALAC, WAV, AIFF, APE, WavPack, MP3, AAC, M4A, MP4, OGG, Opus, WMA.
 **Themes**
 Dark, Gray, Midnight, Light, System — plus a custom theme editor.
 
-**Languages — 10 built in**
-English, Arabic, Chinese (Simplified), Chinese (Traditional), French, Japanese,
-Korean, Russian (new after 1.6.2, GitHub #128), Spanish, Turkish
+**Languages — 12 built in**
+English, Arabic, Chinese (Simplified), Chinese (Traditional), French, German,
+Japanese, Korean, Persian (GitHub #271), Russian (new after 1.6.2, GitHub #128),
+Spanish, Turkish
 (`src/Noctis.UI/Localization/Strings*.resx`, `Loc.KnownCultures`). Picked in
 Settings → General → Language, switches without a restart, untranslated strings
 fall back to English. Community translations on Crowdin.
@@ -144,7 +145,6 @@ Source: `docs/PLUGINS.md`, `docs/LOCAL-API.md` and the plugin host in the app.
 | DSD / DSF / DFF playback | Indexed and browsable only. The bundled VLC 3.x has no DSD decoder. |
 | Streaming from Navidrome, SMB or WebDAV | No shipped UI can create a source connection. WebDAV is a stub returning empty. |
 | An offline cache for remote content | `OfflineCacheService` is dead code; nothing resolves it. |
-| Artist biographies | No bio feature exists. Only album descriptions, from Last.fm. |
 | MusicBrainz as the artist-image source | Portraits come from Deezer only. |
 | Ambient backgrounds on **album** pages | `AlbumDetailViewModel` sets the brush to null; the gradient sits at opacity 0. Lyrics pages only. |
 | A "Compilations" album category | The fourth chip is "Other" — it buckets Compilation, Live, Remix and Soundtrack. |

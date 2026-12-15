@@ -29,18 +29,46 @@ public static class LyricsLoader
 {
     private static readonly string[] SidecarOrder = [".ttml", ".elrc", ".lrc"];
 
-    public static LoadedLyrics Load(Track track, ITrackFileAccess files, bool joinSplitWords)
+    /// <param name="lookups">Optional: what earlier loads learned about the file (no sidecar beside
+    /// it, its tags' lyrics), so this one skips that I/O, and where this one adds to it.</param>
+    /// <param name="preferredLanguage">UI language tag: a TTML with several translations shows that one.</param>
+    public static LoadedLyrics Load(Track track, ITrackFileAccess files, bool joinSplitWords, LyricsLookupCache? lookups = null,
+        string? preferredLanguage = null)
     {
-        var remaining = SidecarOrder;
+        var known = lookups?.Get(track);
+        var findings = new Findings { NoSidecar = known is { NoSidecar: true }, Embedded = known?.Embedded };
+        var result = Load(track, files, joinSplitWords, findings, preferredLanguage);
+        lookups?.Set(track, findings.NoSidecar, findings.Embedded);
+        return result;
+    }
+
+    /// <summary>What one load learned about the file (see <see cref="LyricsLookupCache"/>).</summary>
+    private sealed class Findings
+    {
+        /// <summary>Every sidecar format was asked for and none was there (one that would not
+        /// parse is not "none": the search runs again next time).</summary>
+        public bool NoSidecar;
+
+        /// <summary>The tags' lyrics, once read (null: not read).</summary>
+        public EmbeddedLyricsText? Embedded;
+    }
+
+    private static LoadedLyrics Load(Track track, ITrackFileAccess files, bool joinSplitWords, Findings findings, string? preferredLanguage)
+    {
+        var remaining = findings.NoSidecar ? Array.Empty<string>() : SidecarOrder;
         string? unparsedTtml = null;
         while (remaining.Length > 0)
         {
             var hit = files.ReadSidecar(track.FilePath, remaining);
-            if (hit == null) break;
+            if (hit == null)
+            {
+                if (ReferenceEquals(remaining, SidecarOrder)) findings.NoSidecar = true;
+                break;
+            }
             var text = LyricsTextDecoder.Decode(hit.Bytes);
             if (hit.Extension != ".ttml" && LyricsSearchSelector.IsInstrumentalPlaceholder(text)) return LoadedLyrics.Instrumental;
             var parsed = hit.Extension == ".ttml"
-                ? FromTtml(text, joinSplitWords, LyricsSource.SidecarTtml)
+                ? FromTtml(text, joinSplitWords, preferredLanguage, LyricsSource.SidecarTtml)
                 : FromLrc(text, hit.Extension == ".elrc" ? LyricsSource.SidecarElrc : LyricsSource.SidecarLrc);
             if (parsed != null) return parsed;
             if (hit.Extension == ".ttml") unparsedTtml ??= text;
@@ -61,12 +89,18 @@ public static class LyricsLoader
 
         // A whole TTML document as the lyrics text (pasted into a tagger's lyrics field, GitHub
         // #132) is timed lyrics, read as the .ttml sidecar is — not markup to print.
-        if (TtmlParser.LooksLikeTtml(plain) && FromTtml(plain, joinSplitWords, LyricsSource.EmbeddedSynced) is { } ttmlField)
+        if (TtmlParser.LooksLikeTtml(plain) && FromTtml(plain, joinSplitWords, preferredLanguage, LyricsSource.EmbeddedSynced) is { } ttmlField)
             return ttmlField;
 
         // The file's own tags, read now: SYLT and SYNCEDLYRICS, and the UNSYNCEDLYRICS-style
         // aliases a row scanned before GitHub #135 never stored.
-        var embedded = ReadEmbedded(track, files);
+        EmbeddedLyricsText embedded;
+        if (findings.Embedded is { } read) embedded = read;
+        else
+        {
+            embedded = ReadEmbedded(track, files, out var opened);
+            if (opened) findings.Embedded = embedded;
+        }
         if (IsInstrumental(embedded.Synced, string.IsNullOrWhiteSpace(plain) ? embedded.Text : null)) return LoadedLyrics.Instrumental;
         if (!string.IsNullOrWhiteSpace(embedded.Synced)
             && FromLrc(embedded.Synced, embedded.SyncedFromSylt ? LyricsSource.EmbeddedSylt : LyricsSource.EmbeddedSynced) is { IsSynced: true } fileSynced)
@@ -76,7 +110,7 @@ public static class LyricsLoader
         {
             if (LrcParser.ContainsTimestamp(embedded.Text) && FromLrc(embedded.Text, LyricsSource.EmbeddedSynced) is { IsSynced: true } timed)
                 return timed;
-            if (TtmlParser.LooksLikeTtml(embedded.Text) && FromTtml(embedded.Text, joinSplitWords, LyricsSource.EmbeddedSynced) is { } ttmlTag)
+            if (TtmlParser.LooksLikeTtml(embedded.Text) && FromTtml(embedded.Text, joinSplitWords, preferredLanguage, LyricsSource.EmbeddedSynced) is { } ttmlTag)
                 return ttmlTag;
             plain = embedded.Text;
         }
@@ -127,9 +161,9 @@ public static class LyricsLoader
         return text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
     }
 
-    private static LoadedLyrics? FromTtml(string text, bool joinSplitWords, LyricsSource source)
+    private static LoadedLyrics? FromTtml(string text, bool joinSplitWords, string? preferredLanguage, LyricsSource source)
     {
-        var (lines, _) = TtmlParser.Parse(text, joinSplitWords, maxLines: LrcParser.ListMaxLines);
+        var (lines, _) = TtmlParser.Parse(text, joinSplitWords, preferredLanguage, LrcParser.ListMaxLines);
         return lines is { Count: > 0 } ? Synced(lines, source) : null;
     }
 
@@ -147,6 +181,8 @@ public static class LyricsLoader
     private static LoadedLyrics Synced(List<LyricLine> lines, LyricsSource source)
     {
         LrcParser.InsertIntroPlaceholderIfNeeded(lines);
+        // The desktop's break dots too (GitHub #284): the phone page draws any placeholder.
+        LrcParser.InsertInterludePlaceholders(lines);
         return new LoadedLyrics(lines, true, source);
     }
 
@@ -157,9 +193,12 @@ public static class LyricsLoader
     /// segment is the percent-encoded document id, whose tail is the display name on the
     /// external-storage provider. An opaque id has no extension, TagLib refuses it, and the
     /// read is simply empty.</summary>
-    private static EmbeddedLyricsText ReadEmbedded(Track track, ITrackFileAccess files)
+    /// <param name="opened">The audio opened, so the result is what its tags hold (not a file
+    /// that could not be read).</param>
+    private static EmbeddedLyricsText ReadEmbedded(Track track, ITrackFileAccess files, out bool opened)
     {
         var stream = files.OpenAudio(track.FilePath);
+        opened = stream != null;
         if (stream == null) return EmbeddedLyricsText.Empty;
         var name = files.AudioFileName(track.FilePath) ?? Path.GetFileName(Uri.UnescapeDataString(track.FilePath));
         return EmbeddedLyrics.ReadStream(stream, name);

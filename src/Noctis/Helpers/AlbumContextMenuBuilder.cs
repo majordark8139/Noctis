@@ -32,11 +32,15 @@ public sealed class AlbumContextMenuBuilder
     public MenuItem Metadata { get; private set; } = null!;
     /// <summary>GitHub #178: the album (or the Ctrl-selection) → one album. Bound by <see cref="BindGroupAlbums"/>.</summary>
     public MenuItem GroupAlbums { get; private set; } = null!;
+    /// <summary>Undo Grouping: puts back what Group into One Album / Move to Album changed. Bound by <see cref="Bind"/> (rebound by <see cref="BindUndoGroupAlbums"/>).</summary>
+    public MenuItem UndoGroupAlbums { get; private set; } = null!;
     public MenuItem EditDescription { get; private set; } = null!;
     public MenuItem Convert { get; private set; } = null!;
     public MenuItem ScanReplayGain { get; private set; } = null!;
     /// <summary>GitHub #195: every song of the album (or the Ctrl-selection) → the bulk Find Lyrics dialog. Bound by <see cref="BindFindLyrics"/>.</summary>
     public MenuItem FindLyrics { get; private set; } = null!;
+    /// <summary>GitHub #267: the album (or the Ctrl-selection) → Get Genres from Discogs. Bound by <see cref="BindDiscogsGenres"/>.</summary>
+    public MenuItem DiscogsGenres { get; private set; } = null!;
     public MenuItem ShowFolder { get; private set; } = null!;
     /// <summary>GitHub #121: the album's songs → Send to Folder (copy or move). Bound by <see cref="BindSendToFolder"/>.</summary>
     public MenuItem SendToFolder { get; private set; } = null!;
@@ -127,6 +131,9 @@ public sealed class AlbumContextMenuBuilder
         GroupAlbums.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(GroupAlbums);
 
+        UndoGroupAlbums = MenuV2.Row(resourceHost, Loc.T("GroupAlbums.Undo"), "MenuLineUngroup", visible: false);
+        items.Add(UndoGroupAlbums);
+
         EditDescription = new MenuItem { Header = "Update Description", IsVisible = false };
         EditDescription.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(EditDescription);
@@ -139,6 +146,9 @@ public sealed class AlbumContextMenuBuilder
         ScanReplayGain.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Metadata%20ICON.png");
         items.Add(ScanReplayGain);
 
+        DiscogsGenres = MenuV2.Row(resourceHost, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        items.Add(DiscogsGenres);
+
         // No "Search Lyrics" here (GitHub #208): it searched the album's first song only and opened
         // the lyrics page over whatever was playing. Find Lyrics… covers every song of the album.
         FindLyrics = new MenuItem { Header = Loc.T("LibraryAlbums.FindLyrics"), IsVisible = false };
@@ -147,11 +157,11 @@ public sealed class AlbumContextMenuBuilder
 
         // Lyrics Background Video ▸ — one clip for every song on this album (a song's own
         // clip still wins). Static commands; see Helpers.LyricsBackgroundOverrides.
-        LyricsBackground = new MenuItem { Header = "Lyrics Background Video" };
+        LyricsBackground = new MenuItem { Header = Loc.T("AlbumDetail.LyricsBackgroundVideo") };
         LyricsBackground.Icon = TrackContextMenuBuilder.CreatePngIcon("avares://Noctis.UI/Assets/Icons/Lyrics%20ICON.png");
-        LyricsBackgroundChoose = new MenuItem { Header = "Choose video for this album", Command = LyricsBackgroundOverrides.ChooseForAlbumCommand };
+        LyricsBackgroundChoose = new MenuItem { Header = Loc.T("AlbumDetail.ChooseAlbumVideo"), Command = LyricsBackgroundOverrides.ChooseForAlbumCommand };
         LyricsBackground.Items.Add(LyricsBackgroundChoose);
-        LyricsBackgroundClear = new MenuItem { Header = "Use default video", Command = LyricsBackgroundOverrides.ClearForAlbumCommand };
+        LyricsBackgroundClear = new MenuItem { Header = Loc.T("AlbumDetail.UseDefaultVideo"), Command = LyricsBackgroundOverrides.ClearForAlbumCommand };
         LyricsBackground.Items.Add(LyricsBackgroundClear);
         items.Add(LyricsBackground);
         items.Add(BuildCarouselStyle(resourceHost));
@@ -218,8 +228,10 @@ public sealed class AlbumContextMenuBuilder
         items.Add(new Separator());
         Metadata = MenuV2.Row(host, Loc.T("LibraryAlbums.Metadata"), "MenuLineEdit");
         items.Add(Metadata);
-        GroupAlbums = MenuV2.Row(host, Loc.T("GroupAlbums.Menu"), "MenuLineAlbum", visible: false);
+        GroupAlbums = MenuV2.Row(host, Loc.T("GroupAlbums.Menu"), "MenuLineGroupAlbums", visible: false);
         items.Add(GroupAlbums);
+        UndoGroupAlbums = MenuV2.Row(host, Loc.T("GroupAlbums.Undo"), "MenuLineUngroup", visible: false);
+        items.Add(UndoGroupAlbums);
         EditDescription = MenuV2.Row(host, Loc.T("AlbumDetail.EditDescription"), null, visible: false);
         items.Add(EditDescription);
         FindLyrics = MenuV2.Row(host, Loc.T("LibraryAlbums.FindLyrics"), "MenuLineLyricsBulk", visible: false);
@@ -244,6 +256,9 @@ public sealed class AlbumContextMenuBuilder
         Tools.Items.Add(Convert);
         ScanReplayGain = MenuV2.Row(host, Loc.T("LibraryAlbums.ScanReplayGain"), "MenuLineReplayGain", visible: false);
         Tools.Items.Add(ScanReplayGain);
+        // GitHub #267
+        DiscogsGenres = MenuV2.Row(host, Loc.T("DiscogsGenres.Menu"), "MenuLineBadge", visible: false);
+        Tools.Items.Add(DiscogsGenres);
         DontScrobble = MenuV2.Row(host, string.Empty, "MenuLineScrobbleOff", visible: false);
         Tools.Items.Add(DontScrobble);
         items.Add(Tools);
@@ -316,6 +331,9 @@ public sealed class AlbumContextMenuBuilder
         BindOptional(Convert, convertCommand, album);
         BindOptional(ScanReplayGain, scanReplayGainCommand, album);
         BindOptional(SnoozeForMonth, snoozeCommand, album);
+        // Discord 12-01: every album menu offers Undo Grouping by the one rule; the Albums page
+        // rebinds it for its Ctrl-selection (BindUndoGroupAlbums with its own command).
+        BindOptional(UndoGroupAlbums, ViewModels.UndoGroupingFlow.CommandFor(album), album);
 
         ShowFolder.Command = showInExplorerCommand;
         ShowFolder.CommandParameter = album;
@@ -354,6 +372,17 @@ public sealed class AlbumContextMenuBuilder
     }
 
     /// <summary>
+    /// Undo Grouping, next to Group into One Album: shown only with a command, which the view
+    /// passes only when the album holds songs a grouping changed that can be put back. <see cref="Bind"/>
+    /// already binds it for the album alone; the Albums page calls this for its Ctrl-selection.
+    /// </summary>
+    public void BindUndoGroupAlbums(Album album, ICommand? undoCommand)
+    {
+        BindOptional(UndoGroupAlbums, undoCommand, album);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
+    /// <summary>
     /// GitHub #195: "Find Lyrics…" for every song of the album or the Ctrl-selection it is in
     /// (hidden when null). Separate from <see cref="Bind"/> like <see cref="BindSendToFolder"/>.
     /// </summary>
@@ -365,9 +394,19 @@ public sealed class AlbumContextMenuBuilder
         if (IsV2) MenuV2.RefreshLayout(Menu.Items);
     }
 
+    /// <summary>
+    /// GitHub #267: "Get Genres from Discogs" for the album or the Ctrl-selection it is in (hidden
+    /// when null). Separate from <see cref="Bind"/> like <see cref="BindSendToFolder"/>.
+    /// </summary>
+    public void BindDiscogsGenres(Album album, ICommand? discogsGenresCommand)
+    {
+        BindOptional(DiscogsGenres, discogsGenresCommand, album);
+        if (IsV2) MenuV2.RefreshLayout(Menu.Items);
+    }
+
     private MenuItem BuildCarouselStyle(Control host)
     {
-        CarouselStyle = MenuV2.Row(host, Loc.T("Menu.CarouselStyle"), "MenuLineAlbum", visible: false);
+        CarouselStyle = MenuV2.Row(host, Loc.T("Menu.CarouselStyle"), "MenuLineCarousel", visible: false);
         var rows = new List<MenuItem> { new() { Header = Loc.T("Menu.CarouselStyleDefault"), Command = AlbumCarouselStyleOverrides.SetCommand } };
         foreach (var style in Enum.GetValues<AlbumCarouselStyle>())
             rows.Add(new MenuItem { Header = Loc.T(StyleKey(style)), Command = AlbumCarouselStyleOverrides.SetCommand });

@@ -45,7 +45,7 @@ public class EmbeddedArtworkBackfillTests : IDisposable
             new TagLib.Picture(new TagLib.ByteVector(EmbeddedBytes))
                 { Type = TagLib.PictureType.FrontCover, MimeType = "image/jpeg" }
         };
-        f.Save();
+        TestTagFiles.Save(f);
         return path;
     }
 
@@ -180,7 +180,7 @@ public class EmbeddedArtworkBackfillTests : IDisposable
         {
             f.Tag.Album = album;
             f.Tag.Performers = new[] { "Backfill Artist" };
-            f.Save();
+            TestTagFiles.Save(f);
         }
         var track = MakeTrack(path, album);
         var (library, persistence) = MakeLibrary(track);
@@ -196,6 +196,127 @@ public class EmbeddedArtworkBackfillTests : IDisposable
 
             Assert.Contains(expected, DebugLog.Snapshot());
             Assert.False(File.Exists(persistence.GetArtworkPath(track.AlbumId)));
+        }
+    }
+
+    /// <summary>Counts the cover reads (each one opens an audio file).</summary>
+    private sealed class CountingArtMetadata : MetadataService, IMetadataService
+    {
+        public int Reads;
+
+        byte[]? IMetadataService.ExtractAlbumArt(string filePath)
+        {
+            Interlocked.Increment(ref Reads);
+            return ExtractAlbumArt(filePath);
+        }
+
+        // The artwork pass reads into pooled buffers; route that through the read above too.
+        PictureBytes? IMetadataService.ExtractAlbumArt(string filePath, System.Buffers.ArrayPool<byte> pool)
+            => PictureBytes.Of(((IMetadataService)this).ExtractAlbumArt(filePath));
+    }
+
+    [Fact]
+    public async Task BackfillMissingArtwork_AnAlbumFoundWithoutArt_IsNotOpenedAgain_UntilItsFolderChanges()
+    {
+        // GitHub #283: the heal runs at every start-up and after every scan, and opened the file of
+        // every album without art again each time (5,000 files at each launch of a 50,000-song test
+        // library), for nothing while neither the file nor its folder had changed.
+        const string album = "Never Any Art";
+        var path = Path.Combine(_musicDir, "bare.wav");
+        using (var fs = File.Create(path))
+            SilentWavFile.Write(fs, seconds: 1, sampleRate: 8000, channels: 1);
+        using (var f = TagLib.File.Create(path))
+        {
+            f.Tag.Album = album;
+            f.Tag.Performers = new[] { "Backfill Artist" };
+            TestTagFiles.Save(f);
+        }
+        var track = MakeTrack(path, album);
+        var persistence = new ArtworkTestPersistence { LibraryTracks = new List<Track> { track } };
+        var metadata = new CountingArtMetadata();
+        using (persistence)
+        {
+            var library = new LibraryService(metadata, persistence, new SqliteLibraryIndexService(persistence), new FakeAuditTrail());
+            await library.LoadAsync();
+            await library.BackgroundInit;
+            Assert.Equal(1, metadata.Reads);
+
+            // The next launch over the same data folder, and a heal after a scan.
+            var next = new LibraryService(metadata, persistence, new SqliteLibraryIndexService(persistence), new FakeAuditTrail());
+            await next.LoadAsync();
+            await next.BackgroundInit;
+            await next.BackfillMissingArtworkAsync();
+            Assert.Equal(1, metadata.Reads);
+
+            // A cover image dropped into the folder (which changes the folder's write time): read, and cached.
+            File.WriteAllBytes(Path.Combine(_musicDir, "cover.png"), CoverBytes);
+            Directory.SetLastWriteTimeUtc(_musicDir, DateTime.UtcNow.AddMinutes(1));
+            await next.BackfillMissingArtworkAsync();
+            Assert.Equal(2, metadata.Reads);
+            Assert.Equal(CoverBytes, File.ReadAllBytes(persistence.GetArtworkPath(track.AlbumId)));
+        }
+    }
+
+    /// <summary>
+    /// Holds the second cover read of the session until released, so a test can act while a
+    /// pass is part-way through its list (one album written, the next one being read).
+    /// </summary>
+    private sealed class GatedArtMetadata : MetadataService, IMetadataService
+    {
+        public readonly ManualResetEventSlim SecondReadStarted = new();
+        public readonly ManualResetEventSlim Release = new();
+        private int _reads;
+
+        byte[]? IMetadataService.ExtractAlbumArt(string filePath)
+        {
+            if (Interlocked.Increment(ref _reads) == 2)
+            {
+                SecondReadStarted.Set();
+                Release.Wait(TimeSpan.FromSeconds(30));
+            }
+            return EmbeddedBytes;
+        }
+
+        // The artwork pass reads into pooled buffers; route that through the read above too.
+        PictureBytes? IMetadataService.ExtractAlbumArt(string filePath, System.Buffers.ArrayPool<byte> pool)
+            => PictureBytes.Of(((IMetadataService)this).ExtractAlbumArt(filePath));
+    }
+
+    [Fact]
+    public async Task ClearDuringTheStartupHeal_EveryAlbumGetsItsTagCoverBackWithoutARescan()
+    {
+        // 11-27: Clear Artwork Cache while the startup heal was running. The heal had already
+        // written the first album's cover; the clear deleted it and asked for a heal of its
+        // own, which returned at the single-flight guard. The running heal only walked the
+        // list it took at its start, so that album stayed bare until the next scan.
+        var a = MakeTrack(CreateWavWithEmbeddedArt("a.wav", "Album A"), "Album A");
+        var b = MakeTrack(CreateWavWithEmbeddedArt("b.wav", "Album B"), "Album B");
+        var persistence = new ArtworkTestPersistence { LibraryTracks = new List<Track> { a, b } };
+        var metadata = new GatedArtMetadata();
+        var library = new LibraryService(metadata, persistence,
+            new SqliteLibraryIndexService(persistence), new FakeAuditTrail());
+        using (persistence)
+        {
+            await library.LoadAsync();
+
+            // The startup heal: one album's cover written, the other one being read.
+            Assert.True(metadata.SecondReadStarted.Wait(TimeSpan.FromSeconds(30)), "the startup heal never read a second cover");
+            var artDir = Path.Combine(persistence.DataDirectory, "artwork");
+            for (var i = 0; i < 300 && Directory.GetFiles(artDir).Length == 0; i++)
+                await Task.Delay(10);
+            Assert.Single(Directory.GetFiles(artDir));
+
+            // Clear Artwork Cache: the folder is emptied, then a heal is asked for.
+            foreach (var f in Directory.GetFiles(artDir)) File.Delete(f);
+            await library.BackfillMissingArtworkAsync();
+
+            metadata.Release.Set();
+            await library.BackgroundInit;
+
+            Assert.True(File.Exists(persistence.GetArtworkPath(a.AlbumId)), "Album A's tag cover was not taken back");
+            Assert.True(File.Exists(persistence.GetArtworkPath(b.AlbumId)), "Album B's tag cover was not taken back");
+            Assert.All(library.Albums.Where(x => x.Id == a.AlbumId || x.Id == b.AlbumId),
+                album => Assert.NotNull(album.ArtworkPath));
         }
     }
 

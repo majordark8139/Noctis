@@ -20,13 +20,17 @@ namespace Noctis.Services;
 public static class ArtworkCache
 {
     /// <summary>
-    /// Whether decoded covers register their native size with GC.AddMemoryPressure (on by default:
-    /// the desktop relies on it). The phone turns it off at startup: on Android the pressure forces
-    /// full collections, and each one makes ART run an explicit concurrent GC on the UI thread
-    /// (9-38 ms on the emulator), a hitch per burst of covers while scrolling (11-05). Read per
-    /// entry when it is added, so flipping it never unbalances Add/Remove.
+    /// Whether decoded covers register their native size with GC.AddMemoryPressure. Off (12-14):
+    /// once the pressure registered passes the runtime's budget, every AddMemoryPressure call starts a
+    /// gen2 collection on the calling thread (a background one while music plays), and a song change
+    /// decodes the new cover at several sizes: 4-5 background gen2s per song change in the app's log,
+    /// pauses the audio render thread felt (GaplessEngine.RenderStall gcPauseMs). They could never
+    /// free a cover: the cache disposes every bitmap it owns itself (TryDispose), so nothing waits for
+    /// a finalizer (SongChangeGcRequestTests has the numbers). The phone turned it off at 11-05 for
+    /// the same reason (on Android each forced collection made ART run an explicit GC on the UI
+    /// thread). Read per entry when it is added, so flipping it never unbalances Add/Remove.
     /// </summary>
-    public static bool UseMemoryPressure { get; set; } = true;
+    public static bool UseMemoryPressure { get; set; }
 
     private sealed class CacheEntry
     {
@@ -226,6 +230,29 @@ public static class ArtworkCache
     }
 
     /// <summary>
+    /// <see cref="Release"/> for a holder whose bitmap is not coming back: a song's cover on a
+    /// now-playing surface once the next song replaced it (GitHub #270). When this was the last
+    /// holder the entry leaves the cache too and is disposed after the grace period, instead of
+    /// staying resident until the byte budget pushes it out: one such cover per song change
+    /// filled the whole budget with songs already played. A bitmap another surface still holds
+    /// stays cached.
+    /// </summary>
+    public static void ReleaseAndForget(Bitmap? bitmap)
+    {
+        if (bitmap is null || !EntryByBitmap.TryGetValue(bitmap, out var entry)) return;
+        var refs = Interlocked.Decrement(ref entry.Refs);
+        if (refs < 0) Interlocked.Exchange(ref entry.Refs, 0);
+        if (refs > 0) return;
+        if (Volatile.Read(ref entry.State) == 1)
+        {
+            ScheduleDispose(entry);
+            return;
+        }
+        if (Cache.TryRemove(new KeyValuePair<string, CacheEntry>(entry.Key, entry)))
+            OnEntryRemoved(entry);
+    }
+
+    /// <summary>
     /// Removes a cached bitmap for the given path so the next load reads fresh data from disk.
     /// The bitmap is disposed once every holder has released it.
     /// </summary>
@@ -246,6 +273,79 @@ public static class ArtworkCache
         }
         ArtworkThumbnailCache.Invalidate(path);
         Invalidated?.Invoke(path);
+    }
+
+    /// <summary>
+    /// Settings › Clear Artwork Cache: forgets every decoded cover whose file lies under
+    /// <paramref name="folder"/> (cached, or evicted but still on screen), and the colours
+    /// worked out from them, then tells the controls showing one to load again. Covers
+    /// written back to the same paths later are decoded fresh instead of served from memory.
+    /// Returns how many cached bitmaps were dropped.
+    /// </summary>
+    public static int ForgetFolder(string folder)
+    {
+        if (string.IsNullOrEmpty(folder)) return 0;
+        var dropped = 0;
+        foreach (var entry in Cache.Values)
+        {
+            if (!IsUnder(entry.Path, folder)) continue;
+            if (!Cache.TryRemove(new KeyValuePair<string, CacheEntry>(entry.Key, entry))) continue;
+            dropped++;
+            OnEntryRemoved(entry);
+        }
+        DominantColorExtractor.ForgetUnder(folder);
+        ArtworkVibrantColor.ForgetUnder(folder);
+        FolderInvalidated?.Invoke(folder);
+        return dropped;
+    }
+
+    /// <summary>
+    /// Paths a load found no file at (a cover not cached yet, or deleted by Clear Artwork Cache).
+    /// A control showing the placeholder for one keeps that path; when the file is written back
+    /// at the same path, <see cref="FileWritten"/> tells it to load. A hint, not a ledger: it is
+    /// emptied when it grows past <see cref="MaxMissingPaths"/>.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, byte> MissingOnLoad = new(StringComparer.Ordinal);
+    internal const int MaxMissingPaths = 4096;
+
+    private static void NoteMissing(string path)
+    {
+        if (MissingOnLoad.Count >= MaxMissingPaths) MissingOnLoad.Clear();
+        MissingOnLoad.TryAdd(path, 0);
+    }
+
+    /// <summary>
+    /// A cover file was written (PersistenceService.ArtworkSaved, any thread). Clear Artwork Cache
+    /// rebuilds the albums while the heal is already writing covers back: one written first keeps
+    /// its album's path unchanged, so the control the clear reloaded (and found empty) was never
+    /// told and showed the placeholder until the page was rebuilt. Only a path a load found
+    /// missing is invalidated, so a first scan's thousands of new covers cost a lookup each.
+    /// </summary>
+    public static void FileWritten(string path)
+    {
+        if (!string.IsNullOrEmpty(path) && MissingOnLoad.TryRemove(path, out _))
+            Invalidate(path);
+    }
+
+    /// <summary>Raised by <see cref="ForgetFolder"/>: controls showing a cover under the folder reload.</summary>
+    public static event Action<string>? FolderInvalidated;
+
+    /// <summary>True when <paramref name="path"/> is a file somewhere under <paramref name="folder"/>.</summary>
+    public static bool IsUnder(string? path, string folder)
+    {
+        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(folder)) return false;
+        var root = folder.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        return path.Length > root.Length
+               && path.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+               && (path[root.Length] == System.IO.Path.DirectorySeparatorChar
+                   || path[root.Length] == System.IO.Path.AltDirectorySeparatorChar);
+    }
+
+    /// <summary>Removes every key under <paramref name="folder"/> from a path-keyed cache.</summary>
+    internal static void RemoveKeysUnder<T>(ConcurrentDictionary<string, T> cache, string folder)
+    {
+        foreach (var key in cache.Keys)
+            if (IsUnder(key, folder)) cache.TryRemove(key, out _);
     }
 
     /// <summary>Normalized decode widths seen so far (used as a set; the value is unused).</summary>
@@ -286,7 +386,10 @@ public static class ArtworkCache
         try
         {
             if (DecoderOverride is null && !File.Exists(path))
+            {
+                NoteMissing(path);
                 return null;
+            }
 
             var width = KeyWidth(decodeWidth, exact);
             var key = BuildKey(path, width, exact);
@@ -337,10 +440,70 @@ public static class ArtworkCache
     /// <summary>Decodes started and not finished, by cache key (see <see cref="LoadAndCache(string,int,bool,bool)"/>).</summary>
     private static readonly ConcurrentDictionary<string, Lazy<CacheEntry?>> InFlight = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// As <see cref="LoadAndCache(string,int,bool,bool)"/> with acquire (the caller releases the
+    /// bitmap), run on a pool thread, but registered as running before this returns: a smaller size
+    /// of the same cover asked for from now on waits for this decode and is made from it. At a song
+    /// change the player asks for its cover (512 px) and then tells the play bar the path, whose
+    /// 32 px cover was decoded from the file at the same moment, a second file decode per song
+    /// (12-14). Bucketed widths only.
+    /// </summary>
+    public static Task<Bitmap?> LoadAndCacheInBackground(string path, int decodeWidth)
+    {
+        var width = KeyWidth(decodeWidth, exact: false);
+        var key = BuildKey(path, width);
+        if (Cache.TryGetValue(key, out var hit))
+        {
+            Touch(hit);
+            Acquire(hit.Bitmap);
+            return Task.FromResult<Bitmap?>(hit.Bitmap);
+        }
+        var mine = new Lazy<CacheEntry?>(() => DecodeAndAdd(path, width, key, acquire: true), LazyThreadSafetyMode.ExecutionAndPublication);
+        if (!ReferenceEquals(InFlight.GetOrAdd(key, mine), mine))
+            return Task.Run(() => LoadAndCache(path, width, exact: false, acquire: true));   // already running: join it
+        return Task.Run(() =>
+        {
+            try
+            {
+                // Always through the decode, even for a file that is gone: a smaller request may
+                // already have run it for this one, and the hold it took is this caller's.
+                var entry = mine.Value;
+                if (entry is null && DecoderOverride is null && !File.Exists(path)) NoteMissing(path);
+                return entry?.Bitmap;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                InFlight.TryRemove(new KeyValuePair<string, Lazy<CacheEntry?>>(key, mine));
+            }
+        });
+    }
+
+    /// <summary>
+    /// Waits for a decode of <paramref name="path"/> larger than <paramref name="width"/> that is
+    /// already running (or registered, <see cref="LoadAndCacheInBackground"/>), so
+    /// <see cref="FromLargerDecode"/> can make this size from it. A registered decode nobody has
+    /// started yet is run here, once, for both.
+    /// </summary>
+    private static void AwaitLargerInFlight(string path, int width)
+    {
+        foreach (var observed in _observedWidths.Keys)
+        {
+            if (observed <= width || !InFlight.TryGetValue($"{observed}|{path}", out var larger)) continue;
+            try { _ = larger.Value; }
+            catch { /* that decode failed: this one reads the file itself */ }
+            return;
+        }
+    }
+
     /// <summary>The decode behind a cache miss: <paramref name="width"/> pixels of <paramref name="path"/>,
     /// cached under <paramref name="key"/> (held for the caller with <paramref name="acquire"/>).</summary>
     private static CacheEntry? DecodeAndAdd(string path, int width, string key, bool acquire)
     {
+        AwaitLargerInFlight(path, width);
         // A size of a cover already decoded larger (an Albums tile, then Search's smaller tile
         // or a song row) is made from that decode: the file is not read and decoded again.
         var bitmap = FromLargerDecode(path, width);
@@ -376,11 +539,9 @@ public static class ArtworkCache
         }
         EntryByBitmap[bitmap] = newEntry;
         Interlocked.Add(ref _totalBytes, newEntry.Bytes);
-        // The decoded pixels live in native (Skia) memory the GC can't see — the
-        // managed Bitmap wrapper is tiny, so without this hint evicted bitmaps sit
-        // in the finalizer queue for ages while native memory climbs into the GBs.
-        // Registering the real cost makes Gen2 collections (and thus finalization
-        // of evicted, no-longer-referenced bitmaps) keep pace with decode churn.
+        // The decoded pixels live in native (Skia) memory the GC can't see. They are
+        // freed by TryDispose (evicted and unheld), never by a finalizer, so telling
+        // the GC about them only bought induced gen2 collections (see UseMemoryPressure).
         if (UseMemoryPressure)
         {
             GC.AddMemoryPressure(newEntry.Bytes);
@@ -530,6 +691,8 @@ public static class ArtworkCache
         if (Volatile.Read(ref entry.Refs) > 0) return; // Release will reschedule
         if (Interlocked.CompareExchange(ref entry.State, 2, 1) != 1) return; // still cached, or already disposed
         EntryByBitmap.TryRemove(entry.Bitmap, out _);
+        try { Disposing?.Invoke(entry.Bitmap); }
+        catch { /* a listener's failure must not keep the bitmap alive */ }
         try { entry.Bitmap.Dispose(); }
         catch { /* a bitmap the platform already tore down */ }
         if (!entry.Pressured) return;
@@ -537,6 +700,13 @@ public static class ArtworkCache
         try { GC.RemoveMemoryPressure(entry.Bytes); }
         catch { /* mismatched pressure is non-fatal */ }
     }
+
+    /// <summary>
+    /// Raised (on any thread) right before a cached bitmap is disposed: what was made from it
+    /// (the lyrics page's blurred copy, PreBlurredArtworkConverter) can be freed with it instead
+    /// of waiting for the finalizer.
+    /// </summary>
+    public static event Action<Bitmap>? Disposing;
 
     /// <summary>Test seam: raised by <see cref="ClearForTests"/> before it disposes the bitmaps.</summary>
     internal static event Action? ClearingForTests;
@@ -550,7 +720,11 @@ public static class ArtworkCache
     {
         // First: a control still on screen (a window a test left open) must let go of its
         // cover, or its next layout reads a disposed bitmap and throws.
+        // A load the previous test started must land before the next test's decoder is set, and
+        // before the controls let go below (a load landing after would put a bitmap back up).
+        Noctis.Controls.CachedImage.WaitForLoadsForTests(TimeSpan.FromSeconds(30));
         ClearingForTests?.Invoke();
+        MissingOnLoad.Clear();
         foreach (var key in Cache.Keys.ToList())
         {
             if (Cache.TryRemove(key, out var removed))

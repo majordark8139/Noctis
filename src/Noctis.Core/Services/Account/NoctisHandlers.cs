@@ -8,22 +8,23 @@ namespace Noctis.Mobile.Services.Account;
 public static class NoctisHandlers
 {
     /// <summary>
-    /// A SocketsHttpHandler whose TLS check is exactly the account service's pin check: the
-    /// platform's own chain/name verdict is ignored (a self-signed desktop certificate always
-    /// "fails" it). Used on Windows and in tests.
+    /// A SocketsHttpHandler whose TLS check is exactly the account service's check: the
+    /// platform's own chain/name verdict decides nothing here (a self-signed desktop
+    /// certificate always "fails" it); it is only handed on, for a public address. Used on
+    /// Windows and in tests.
     /// </summary>
-    public static HttpMessageHandler Sockets(Func<X509Certificate2, bool> acceptCertificate) => new SocketsHttpHandler
+    public static HttpMessageHandler Sockets(NoctisCertificateCheck acceptCertificate) => new SocketsHttpHandler
     {
         SslOptions = new SslClientAuthenticationOptions
         {
-            RemoteCertificateValidationCallback = (_, cert, _, _) => cert switch
+            RemoteCertificateValidationCallback = (_, cert, _, errors) => cert switch
             {
                 null => false,
-                X509Certificate2 c2 => acceptCertificate(c2),
+                X509Certificate2 c2 => acceptCertificate(c2, errors == SslPolicyErrors.None),
 #if NET9_0_OR_GREATER
-                _ => acceptCertificate(X509CertificateLoader.LoadCertificate(cert.GetRawCertData())),
+                _ => acceptCertificate(X509CertificateLoader.LoadCertificate(cert.GetRawCertData()), errors == SslPolicyErrors.None),
 #else
-                _ => acceptCertificate(new X509Certificate2(cert.GetRawCertData())),
+                _ => acceptCertificate(new X509Certificate2(cert.GetRawCertData()), errors == SslPolicyErrors.None),
 #endif
             },
         },

@@ -19,6 +19,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
     private TaskbarIntegrationService? _taskbar;
     private SmtcService? _smtc;
+    private Win7MediaKeyService? _win7MediaKeys;
     private MprisService? _mpris;
     private LinuxResumeWatcher? _resumeWatcher;
     private LinuxTrayHost? _trayHost;
@@ -126,6 +127,24 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private void ApplyTrackLinkAccent(bool accent) => Classes.Set("plain-track-links", !accent);
 
     private EventHandler? _accentWindowTintGlassHandler;
+    private EventHandler? _themeResourcesApplyingHandler;
+
+    /// <summary>A theme switch has its new surfaces in place but has not told the tree yet: the
+    /// glass overlay follows them inside that one notification (the switch's own refresh after it
+    /// then finds nothing to do), instead of a second walk of the whole window.</summary>
+    private void FollowThemeWithLiquidGlass()
+    {
+        if (!_liquidGlassActive || _liquidGlassLayer == null) return;
+        _liquidGlassLayer.BeginUpdate();
+        try
+        {
+            ApplyLiquidGlass(true);
+        }
+        finally
+        {
+            _liquidGlassLayer.EndUpdateCovered();
+        }
+    }
 
     /// <summary>GitHub #240: "Tint window with accent colour" on or off. App re-applies the
     /// accent with (or without) the shaded backgrounds; Liquid Glass then re-reads them.</summary>
@@ -186,6 +205,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private EventHandler<bool>? _sidebarAlwaysExpandedHandler;
     private System.ComponentModel.PropertyChangedEventHandler? _sidebarAutoHideHandler;
     private ResourceDictionary? _liquidGlassOverlay;
+    private ResourceLayer? _liquidGlassLayer;
+    private (Color Main, Color Sidebar)? _liquidGlassTints;
     private bool _liquidGlassActive;
     private System.ComponentModel.PropertyChangedEventHandler? _playerPropertyChangedHandler;
     private System.ComponentModel.PropertyChangedEventHandler? _queuePopupStateHandler;
@@ -194,6 +215,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private Track? _trackedFavoriteTrack;
     private Border? _sidebarWrapper;
     private SidebarEdgePeek? _sidebarPeek;
+    private SidebarResizeGrip? _sidebarGrip;
+    private SidebarMotion? _sidebarMotion;
+    private int _sidebarHoverEpoch;
     private Border? _lyricsPanelWrapper;
     private DockPanel? _contentDockPanel;
     private DockPanel? _rootPanel;
@@ -215,6 +239,15 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private int _settingsSheetEpoch;
     private Controls.GlassPanel? _settingsGlass;
     private Border? _settingsCard;
+    // Artist About pop-up (owner 11-30): a second sheet on the Settings scrim.
+    private Border? _aboutOverlay;
+    private Panel? _aboutSheet;
+    private Border? _aboutCard;
+    private Controls.GlassPanel? _aboutGlass;
+    private ArtistAboutSheetView? _aboutView;
+    private int _aboutSheetEpoch;
+    /// <summary>What had the keyboard before the About pop-up opened; it gets it back on close.</summary>
+    private IInputElement? _aboutFocusReturn;
     private Border? _queuePopupPanel;
     private Controls.GlassPanel? _queueGlass;
     private MiniPlayerWindow? _miniPlayer;
@@ -229,12 +262,15 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// its byte budget (128 MB of decoded covers, native memory) with covers of pages that are not
     /// even shown. Once the window has been in the background for <see cref="BackgroundTrimDelay"/>,
     /// the covers no control holds are dropped (<see cref="ArtworkCache.TrimUnheld"/>; what is on
-    /// screen stays) and the managed heap is compacted after it (<see cref="MemoryTrim"/>, a
-    /// background collection while music plays, #139). Coming back and quick minimize/restore
-    /// cycles cancel it.
+    /// screen stays) and the managed heap is trimmed after it (<see cref="MemoryTrim"/>: a
+    /// background collection, then the working set once playback has been idle a while, #139).
+    /// Coming back and quick minimize/restore cycles cancel it.
     /// </summary>
     private void ScheduleBackgroundTrim()
     {
+        // Behind the mini player the app is still in use (its play button is right there),
+        // so only a hidden or minimized window with no mini player lets the working set go.
+        MemoryTrim.SetAppInBackground(IsInBackground && _miniPlayer == null);
         var generation = ++_backgroundTrimGeneration;
         if (!IsInBackground) return;
         DispatcherTimer.RunOnce(() =>
@@ -388,12 +424,16 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private void OnMiniPlayerClosed(object? sender, System.EventArgs e)
     {
         if (sender is MiniPlayerWindow mini)
+        {
             mini.Closed -= OnMiniPlayerClosed;
+            // One VM per open: release its handlers on the shared player/settings/lyrics.
+            (mini.DataContext as MiniPlayerViewModel)?.Dispose();
+        }
         _miniPlayer = null;
 
         Show();
         if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
+            WindowState = _stateBeforeMinimized;
         Activate();
 
         // Opened from fullscreen on macOS (see ToggleMiniPlayer): go back to it, as the
@@ -569,18 +609,37 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // (IsLiquidGlassSupported); this gate also covers a settings file that
         // already carries LiquidGlassEnabled=true.
         if (OperatingSystem.IsLinux()) on = false;
-        _liquidGlassActive = on;
 
-        if (_liquidGlassOverlay != null)
+        // Resolve the active theme's surface colors from Application-level resources
+        // (the window-scoped glass overlay never shadows those), so every theme —
+        // built-in or custom — keeps its own tint behind the glass.
+        var main = on ? ResolveThemeColor("AppMainBackground", Color.Parse("#252525")) : default;
+        var sidebar = on ? ResolveThemeColor("AppSidebarBackground", Color.Parse("#141414")) : default;
+
+        // Already on with these colours: a theme switch that kept them, or the switch's own
+        // refresh after the accent tint's (11-27: each one swapped the window's overlay out and
+        // in, two walks of the whole window, and re-tinted every glass surface for nothing).
+        if (on && _liquidGlassActive && _liquidGlassOverlay != null && _liquidGlassTints == (main, sidebar))
         {
-            Resources.MergedDictionaries.Remove(_liquidGlassOverlay);
-            _liquidGlassOverlay = null;
+            QueueDrawerGlass.Apply(_queuePopupPanel, _queueGlass, glassActive: true);
+            return;
+        }
+
+        _liquidGlassActive = on;
+        _liquidGlassOverlay = null;
+        _liquidGlassTints = null;
+        // One merged entry of this window's resources; swapping its part is one notification.
+        if (_liquidGlassLayer == null)
+        {
+            _liquidGlassLayer = new ResourceLayer(1);
+            Resources.MergedDictionaries.Add(_liquidGlassLayer);
         }
 
         var acrylic = this.FindControl<ExperimentalAcrylicBorder>("LiquidGlassAcrylic");
 
         if (!on)
         {
+            _liquidGlassLayer[0] = null;
             ClearValue(TransparencyLevelHintProperty);
             if (acrylic != null) acrylic.IsVisible = false;
             // Every GlassPanel (sidebar, Settings sheet, island) drops back to its plain fill.
@@ -593,12 +652,6 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
         if (Win7AeroGlassBridge.IsWindows7OrLower)
             Win7AeroGlassBridge.Apply(this, true);
-
-        // Resolve the active theme's surface colors from Application-level resources
-        // (the window-scoped glass overlay never shadows those), so every theme —
-        // built-in or custom — keeps its own tint behind the glass.
-        var main = ResolveThemeColor("AppMainBackground", Color.Parse("#252525"));
-        var sidebar = ResolveThemeColor("AppSidebarBackground", Color.Parse("#141414"));
 
         if (!Win7AeroGlassBridge.IsWindows7OrLower)
         {
@@ -620,13 +673,23 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 };
                 acrylic.IsVisible = true;
             }
+        }
+        else
+        {
+            // On Windows 7, keep the main window background solid to prevent desktop/Explorer bleed-through,
+            // while in-app GlassPanel hosts (sidebar, settings, playback bar) frost the app content beneath them.
+            ClearValue(TransparencyLevelHintProperty);
+            if (acrylic != null) acrylic.IsVisible = false;
+        }
 
-            // Translucent surface variants. The acrylic tint underneath carries most of
-            // the readability: in the content area the window, content-grid and page
-            // layers stack (≈73% net) — text always sits on a solid-enough frosted surface.
-            // AppSidebarBackground stays the theme's own brush: every right-click menu,
-            // flyout and tooltip paints with it, and at 55% they were see-through with no
-            // blur behind them (GitHub #81). The sidebar pill frosts via AppGlass instead.
+        // Translucent surface variants. The acrylic tint underneath carries most of
+        // the readability: in the content area the window, content-grid and page
+        // layers stack (≈73% net) — text always sits on a solid-enough frosted surface.
+        // AppSidebarBackground stays the theme's own brush: every right-click menu,
+        // flyout and tooltip paints with it, and at 55% they were see-through with no
+        // blur behind them (GitHub #81). The sidebar pill frosts via AppGlass instead.
+        if (!Win7AeroGlassBridge.IsWindows7OrLower)
+        {
             _liquidGlassOverlay = new ResourceDictionary
             {
                 ["AppMainBackground"] = new SolidColorBrush(main, 0.35),
@@ -636,15 +699,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 // Accent action buttons deliberately keep their solid accent fill: frosting
                 // them (2026-08-06) read as washed-out, muddy buttons and was reverted 09-07.
             };
-            Resources.MergedDictionaries.Add(_liquidGlassOverlay);
         }
-        else
-        {
-            // On Windows 7, keep the main window background solid to prevent desktop/Explorer bleed-through,
-            // while in-app GlassPanel hosts (sidebar, settings, playback bar) frost the app content beneath them.
-            ClearValue(TransparencyLevelHintProperty);
-            if (acrylic != null) acrylic.IsVisible = false;
-        }
+        _liquidGlassLayer[0] = _liquidGlassOverlay;
+        _liquidGlassTints = (main, sidebar);
 
         // In-app frost: GlassPanel hosts (sidebar, Settings sheet, playback island) blur the
         // app content beneath them. Dialog windows are left alone: an AcrylicBlur hint on a
@@ -796,6 +853,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 ApplyAccentWindowTint(vm.Settings.TintWindowWithAccent);
                 _accentWindowTintGlassHandler = (_, _) => RefreshLiquidGlassForAccentTint();
                 App.AccentApplied += _accentWindowTintGlassHandler;
+                _themeResourcesApplyingHandler = (_, _) => FollowThemeWithLiquidGlass();
+                App.ThemeResourcesApplying += _themeResourcesApplyingHandler;
 
                 _liquidGlassChangedHandler = (_, on) => ApplyLiquidGlass(on);
                 vm.Settings.LiquidGlassChanged += _liquidGlassChangedHandler;
@@ -842,9 +901,14 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                     // the app under it; see BlurredBackdrop.TargetHost / Hole.
                     _settingsScrim.TargetHost = this.FindControl<Panel>("AppContentHost");
                     _settingsScrim.Hole = this.FindControl<Controls.GlassPanel>("SettingsGlass");
+                    // Owner 11-29: scrolling Settings with a song playing retook the blur ~21 times
+                    // a second, a missed frame each; retakes now wait for the scroll to settle.
+                    if (this.FindControl<Border>("SettingsCard") is { } card)
+                        _settingsScrim.HoldRetakesWhileScrolling(card);
                 }
                 _settingsGlass = this.FindControl<Controls.GlassPanel>("SettingsGlass");
                 _settingsCard = this.FindControl<Border>("SettingsCard");
+                InitializeArtistAboutSheet();
                 _queuePopupPanel = this.FindControl<Border>("QueuePopupPanel");
                 _queueGlass = this.FindControl<Controls.GlassPanel>("QueueGlass");
                 QueueDrawerGlass.Apply(_queuePopupPanel, _queueGlass, AppGlass.IsActive);
@@ -854,6 +918,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 InitializeTrayIcon(vm);
                 _trayHost = LinuxTrayHost.TryStart();
                 _smtc = new SmtcService(vm.Player, TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
+                _win7MediaKeys = Win7MediaKeyService.TryStart(vm.Player, TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
                 _mpris = MprisService.TryStart(vm.Player);
                 _resumeWatcher = LinuxResumeWatcher.TryStart(pass => Dispatcher.UIThread.Post(() => RefreshWindowsAfterResume(pass)));
                 _macNowPlaying = MacNowPlayingService.TryStart(vm.Player);
@@ -867,6 +932,13 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 // is no tray to get it back from.
                 if (App.StartMinimizedAtLogin)
                     _ = SettleStartMinimizedAsync();
+
+                // Owner 12-08: the rail in the player bar's colours, on every theme; the idle
+                // "Nothing playing" pill in readable colours too. Before the library load, not
+                // after it: both show from the first frame, and the pill (its setting loads first
+                // thing in InitializeAsync) read in the theme's uncorrected colours until the
+                // load finished (12-13, a test that read its surface early found none).
+                InitializeSidebarSurface(vm);
 
                 await vm.InitializeAsync();
                 Services.StartupTrace.Mark("initialize-async-done");
@@ -908,38 +980,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 _mainVmPropertyChangedHandler = (s, e) =>
                 {
                     var mainVm2 = (MainWindowViewModel)s!;
-                    if (e.PropertyName == nameof(MainWindowViewModel.IsLyricsPanelOpen))
-                    {
-                        if (_lyricsPanelWrapper != null)
-                        {
-                            if (mainVm2.IsLyricsPanelOpen)
-                            {
-                                EnsureLyricsPanelLoaded(mainVm2);
-                                _lyricsPanelWrapper.IsVisible = true;
-                                _lyricsPanelWrapper.Width = 356;
-                                GetLyricsPanelView()?.SetShown(true);
-                            }
-                            else
-                            {
-                                // Slide shut, then drop the subtree out of layout/render —
-                                // a hidden-but-visible panel re-laid-out its word cells on
-                                // every lyrics load (the track-start UI stall).
-                                _lyricsPanelWrapper.Width = 0;
-                                Avalonia.Threading.DispatcherTimer.RunOnce(() =>
-                                {
-                                    if (_lyricsPanelWrapper != null &&
-                                        DataContext is MainWindowViewModel m && !m.IsLyricsPanelOpen)
-                                    {
-                                        _lyricsPanelWrapper.IsVisible = false;
-                                        // Hiding does not detach the view, so un-register it
-                                        // as a lyrics surface explicitly (parks the sync
-                                        // timer, word clock and flowing backdrop).
-                                        GetLyricsPanelView()?.SetShown(false);
-                                    }
-                                }, TimeSpan.FromMilliseconds(240));
-                            }
-                        }
-                    }
+                    // The lyrics side panel: shown / hidden, width, the page's room (MainWindow.LyricsPanel.cs).
+                    OnLyricsPanelPropertyChanged(mainVm2, e);
                     if (e.PropertyName == nameof(MainWindowViewModel.IsLyricsViewActive))
                     {
                         if (_contentDockPanel != null)
@@ -960,11 +1002,19 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                             // Builds the pages not visited yet in small idle slices while it is open.
                             (this.FindControl<ContentControl>("SettingsViewHost")?.Content as SettingsView)?.OnSheetOpened();
                         }
+                        else
+                        {
+                            // A few minutes closed, the pages its visits built go back to their start-up state.
+                            (this.FindControl<ContentControl>("SettingsViewHost")?.Content as SettingsView)?.OnSheetClosed();
+                        }
 
                         if (_settingsOverlay != null && _settingsCard != null)
                         {
                             if (mainVm2.IsSettingsModalOpen)
                             {
+                                // The scrim leaves the Settings frost alone (the About pop-up may
+                                // have had it last).
+                                if (_settingsScrim != null) _settingsScrim.Hole = _settingsGlass;
                                 if (mainVm2.SkipNextSettingsOpenAnimation)
                                 {
                                     // Stats back-arrow reopen: the page underneath was just
@@ -1008,33 +1058,42 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                                         DataContext is MainWindowViewModel m && !m.IsSettingsModalOpen)
                                     {
                                         _settingsOverlay.IsVisible = false;
-                                        SetSettingsScrim(visible: false, opacity: null);
-                                        _settingsScrim?.Release();
+                                        // The card's frost holds a GPU copy of the page under it
+                                        // until let go; the next open takes a new one.
+                                        _settingsGlass?.ReleaseBackdropCopy();
+                                        // Not from under an About pop-up opened meanwhile.
+                                        if (!m.IsArtistAboutOpen)
+                                        {
+                                            SetSettingsScrim(visible: false, opacity: null);
+                                            _settingsScrim?.Release();
+                                        }
                                     }
                                 }, TimeSpan.FromMilliseconds(150));
                             }
                         }
                     }
+                    if (e.PropertyName == nameof(MainWindowViewModel.ArtistAboutPage))
+                        OnArtistAboutPageChanged(mainVm2);
                     if (e.PropertyName == nameof(MainWindowViewModel.IsSidebarHidden))
                     {
                         // Un-hiding restores the pinned layout when "Keep sidebar expanded" is on.
                         var pinned = !mainVm2.IsSidebarHidden && mainVm2.Settings.SidebarAlwaysExpanded;
                         _sidebarPeek?.SyncHidden();
+                        _sidebarGrip?.Sync();
                         if (!mainVm2.IsSidebarHidden)
                             mainVm2.Sidebar.IsExpanded = pinned; // a peek may have left it expanded
+                        var railWidth = mainVm2.IsSidebarHidden ? 0
+                            : pinned ? SidebarOpenWidth(mainVm2) : SidebarEdgePeek.RailWidth;
                         if (_sidebarWrapper != null)
                         {
-                            _sidebarWrapper.Width = mainVm2.IsSidebarHidden ? 0 : (pinned ? 220 : 60);
+                            if (_sidebarMotion != null) _sidebarMotion.Snap(railWidth);
+                            else _sidebarWrapper.Width = railWidth;
                             _sidebarWrapper.Background = null;
                             _sidebarWrapper.IsVisible = !mainVm2.IsSidebarHidden;
                         }
+                        // Drops an in-flight pin slide too.
                         if (_rootPanel != null)
-                        {
-                            _rootPanel.Margin = new Avalonia.Thickness(
-                                mainVm2.IsSidebarHidden ? 0 : (pinned ? 236 : 76), 0, 0, 0);
-                            if (_rootPanel.RenderTransform is TranslateTransform t)
-                                t.X = 0;
-                        }
+                            SidebarMotion.PlacePage(_rootPanel, mainVm2.IsSidebarHidden ? 0 : railWidth + SidebarPageInset);
                     }
                 };
                 vm.PropertyChanged += _mainVmPropertyChangedHandler;
@@ -1044,10 +1103,17 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                 // click or Ctrl+, changed it again: Settings was dead until a restart. Catch up.
                 if (vm.IsSettingsModalOpen)
                     _mainVmPropertyChangedHandler(vm, new System.ComponentModel.PropertyChangedEventArgs(nameof(MainWindowViewModel.IsSettingsModalOpen)));
+                // Discord 12-08: the lyrics panel's place, edge grip and a kept-open panel restored
+                // at start (the same catch-up: it may have opened during InitializeAsync).
+                InitializeLyricsPanelLayout(vm);
+
+                // 12-13: the "Playing Next" pill rides above a page's selection bar.
+                InitializeToastLane(vm);
 
                 // Sidebar hover expand/collapse
                 if (_sidebarWrapper != null)
                 {
+                    _sidebarMotion = new SidebarMotion(_sidebarWrapper, SidebarPane);
                     _sidebarWrapper.PropertyChanged += (_, e) =>
                     {
                         if (e.Property == Border.IsPointerOverProperty && !vm.IsSidebarHidden
@@ -1061,11 +1127,19 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                             // It used to also translate the page 160 px right, which pushed the
                             // page's right edge off-screen while hovering: the Albums grid's last
                             // column and the top-right buttons were cut off (live check 11-23).
-                            var expanded = _sidebarWrapper.IsPointerOver
-                                           && vm.Settings.SidebarHoverExpand;
-                            _sidebarWrapper.Width = expanded ? 220 : 60;
-                            _sidebarWrapper.Background = expanded ? SidebarOverPageBacking(vm) : null;
-                            vm.Sidebar.IsExpanded = expanded;
+                            // Owner 11-26 (choppy): it opened the moment the pointer crossed the
+                            // rail and shut the moment it left, so passing over it or jitter on
+                            // its edge started and reversed the slide. A short intent delay each
+                            // way; the latest pointer state wins.
+                            var want = _sidebarWrapper.IsPointerOver && vm.Settings.SidebarHoverExpand;
+                            var hoverEpoch = ++_sidebarHoverEpoch;
+                            Avalonia.Threading.DispatcherTimer.RunOnce(() =>
+                            {
+                                if (hoverEpoch != _sidebarHoverEpoch || _sidebarWrapper == null
+                                    || vm.IsSidebarHidden || vm.Settings.SidebarAlwaysExpanded) return;
+                                MoveSidebar(vm, _sidebarWrapper.IsPointerOver && vm.Settings.SidebarHoverExpand,
+                                    overPage: true);
+                            }, want ? SidebarMotion.HoverOpenDelay : SidebarMotion.HoverCloseDelay);
                         }
                     };
 
@@ -1073,21 +1147,39 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                     // persisted value lands) — no pointer event will fire to do it for us.
                     // Unlike the transient hover slide (the rail over the page), pinning
                     // reflows the content into the remaining width via a real left margin.
+                    // Discord (Luwi 11-25): drag the rail's right edge to pin / unpin it.
+                    if (this.FindControl<Border>("SidebarResizeGrip") is { } grip)
+                    {
+                        // Discord 11-27: and to resize the expanded sidebar, live, saved on release.
+                        _sidebarGrip = new SidebarResizeGrip(grip,
+                            () => vm.IsSidebarHidden,
+                            () => vm.Settings.SidebarAlwaysExpanded,
+                            pinned => !vm.IsSidebarHidden && vm.Settings.TrySetSidebarPinned(pinned),
+                            () => vm.Settings.SidebarExpandedWidth,
+                            width =>
+                            {
+                                // Follows the pointer directly: no animation to lag behind it.
+                                _sidebarMotion?.Snap(width);
+                                if (_rootPanel != null) SidebarMotion.PlacePage(_rootPanel, width + SidebarPageInset);
+                            },
+                            width => vm.Settings.SetSidebarExpandedWidth(width));
+                        _sidebarGrip.Sync();
+                    }
+
                     _sidebarAlwaysExpandedHandler = (_, pinned) =>
                     {
+                        _sidebarGrip?.Sync();
                         if (_sidebarWrapper == null || vm.IsSidebarHidden) return;
                         var expanded = pinned
                                        || (_sidebarWrapper.IsPointerOver
                                            && vm.Settings.SidebarHoverExpand);
-                        _sidebarWrapper.Width = expanded ? 220 : 60;
-                        _sidebarWrapper.Background = !pinned && expanded ? SidebarOverPageBacking(vm) : null;
+                        ++_sidebarHoverEpoch; // a pending hover move must not undo this
+                        MoveSidebar(vm, expanded, overPage: !pinned);
+                        // The page takes its new margin in one layout and slides there with
+                        // the rail's edge (render transform), instead of jumping at once.
                         if (_rootPanel != null)
-                        {
-                            _rootPanel.Margin = new Avalonia.Thickness(pinned ? 236 : 76, 0, 0, 0);
-                            if (_rootPanel.RenderTransform is TranslateTransform translate)
-                                translate.X = 0;
-                        }
-                        vm.Sidebar.IsExpanded = expanded;
+                            SidebarMotion.SlidePage(_rootPanel,
+                                (pinned ? SidebarOpenWidth(vm) : SidebarEdgePeek.RailWidth) + SidebarPageInset, opening: pinned);
                     };
                     vm.Settings.SidebarAlwaysExpandedChanged += _sidebarAlwaysExpandedHandler;
 
@@ -1109,6 +1201,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                             // A short grace before tucking away, so overshooting the rail by a
                             // few pixels does not snap it shut (GitHub #233 auto-hide).
                             CloseDelay = TimeSpan.FromMilliseconds(300),
+                            Motion = _sidebarMotion,
+                            ExpandedWidthSource = () => SidebarOpenWidth(vm),
                         };
                         _sidebarPeek.SyncHidden();
                     }
@@ -1118,9 +1212,20 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
                     {
                         if (e.PropertyName == nameof(SettingsViewModel.SidebarAutoHide))
                             UpdateImmersiveLyricsState();
+                        else if (e.PropertyName == nameof(SettingsViewModel.SidebarExpandedWidth))
+                            ApplySidebarWidth(vm);
                     };
                     vm.Settings.PropertyChanged += _sidebarAutoHideHandler;
+                    // Discord (Mapletic 12-05) "Sidebar gap": a window state restored during
+                    // start-up (a window closed maximized) runs UpdateImmersiveLyricsState from
+                    // the WindowState observer, after the settings load and before the handler
+                    // above listens. The flag was then already set here, nothing laid the hidden
+                    // sidebar out, and the edge strip later tucked the visible rail away while
+                    // the page kept the rail's margin. Lay it out now (same catch-up as #252).
+                    var hiddenBeforeWiring = vm.IsSidebarHidden;
                     UpdateImmersiveLyricsState();
+                    if (hiddenBeforeWiring && vm.IsSidebarHidden)
+                        _mainVmPropertyChangedHandler(vm, new System.ComponentModel.PropertyChangedEventArgs(nameof(MainWindowViewModel.IsSidebarHidden)));
                     // The settings load may have finished before this subscription existed,
                     // so apply the current value once now (idempotent).
                     _sidebarAlwaysExpandedHandler(vm.Settings, vm.Settings.SidebarAlwaysExpanded);
@@ -1131,14 +1236,66 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     }
 
     /// <summary>
-    /// The hover-expanded rail covers the page's left edge, and the theme's island fill is
-    /// slightly see-through (#F0...), so album titles showed through behind the rail's labels.
-    /// Without Liquid Glass an opaque copy of the island colour goes under it; with Liquid
-    /// Glass the frost is meant to show the page, so nothing is added.
+    /// Expand or collapse the shown rail with <see cref="SidebarMotion"/>. Expanding lays the
+    /// labels out first and the growing rail uncovers them; collapsing keeps them (and the
+    /// backing under them) until the rail is narrow, so the icons never jump to the middle of
+    /// a still-wide rail. <paramref name="overPage"/>: the rail covers the page (not pinned).
+    /// </summary>
+    private void MoveSidebar(MainWindowViewModel vm, bool expanded, bool overPage)
+    {
+        if (_sidebarWrapper is not { } rail || _sidebarMotion == null) return;
+        if (expanded)
+        {
+            rail.Background = overPage ? SidebarOverPageBacking(vm) : null;
+            vm.Sidebar.IsExpanded = true;
+            _sidebarMotion.MoveTo(SidebarOpenWidth(vm));
+            return;
+        }
+        if (vm.Sidebar.IsExpanded) rail.Background = SidebarOverPageBacking(vm);
+        _sidebarMotion.MoveTo(SidebarEdgePeek.RailWidth, () =>
+        {
+            rail.Background = null;
+            vm.Sidebar.IsExpanded = false;
+        });
+    }
+
+    /// <summary>The page's left margin past the rail's width: the rail's 8 px margin and the
+    /// 8 px gap the resize grip fills.</summary>
+    private const double SidebarPageInset = Noctis.Views.SidebarResizeGrip.RailLeft + 8;
+
+    /// <summary>The width the sidebar opens to: a drag's live width, else the saved one
+    /// (Discord 11-27), for pin, hover expand and the hidden sidebar's peek alike.</summary>
+    private double SidebarOpenWidth(MainWindowViewModel vm) =>
+        _sidebarGrip?.ExpandedWidth ?? SidebarWidthMetrics.Clamp(vm.Settings.SidebarExpandedWidth);
+
+    /// <summary>The saved width changed (a drag's release on the sidebar's edge, a
+    /// settings reset): an open sidebar moves to it on the sidebar's curve, and a pinned one
+    /// takes the page along. The rail keeps its width; it opens at the new one next time.</summary>
+    private void ApplySidebarWidth(MainWindowViewModel vm)
+    {
+        _sidebarGrip?.Sync();
+        if (_sidebarWrapper == null || _sidebarMotion == null || vm.IsSidebarHidden
+            || _sidebarGrip?.IsDragging == true) return;
+        var pinned = vm.Settings.SidebarAlwaysExpanded;
+        // Not a rail, nor one closing (its labels stay up until it is narrow).
+        if (!pinned && !(vm.Sidebar.IsExpanded && _sidebarMotion.TargetWidth > SidebarEdgePeek.RailWidth)) return;
+        var width = SidebarOpenWidth(vm);
+        var opening = width > _sidebarMotion.TargetWidth;
+        MoveSidebar(vm, expanded: true, overPage: !pinned);
+        if (pinned && _rootPanel != null)
+            SidebarMotion.SlidePage(_rootPanel, width + SidebarPageInset, opening);
+    }
+
+    /// <summary>
+    /// The hover-expanded rail covers the page's left edge; nothing of the page may show
+    /// through behind the rail's labels. Without Liquid Glass an opaque copy of the rail's
+    /// colour goes under it (MainWindow.SidebarSurface.cs); with Liquid Glass the frost is
+    /// meant to show the page, so nothing is added.
     /// </summary>
     private IBrush? SidebarOverPageBacking(MainWindowViewModel vm)
     {
         if (vm.Settings.LiquidGlassEnabled) return null;
+        if (SidebarSurfaceColor is { } rail) return new SolidColorBrush(rail);
         return this.TryFindResource("IslandBackground", ActualThemeVariant, out var r) && r is ISolidColorBrush b
             ? new SolidColorBrush(Color.FromRgb(b.Color.R, b.Color.G, b.Color.B))
             : null;
@@ -1163,7 +1320,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         var host = this.FindControl<ContentControl>("LyricsPanelHost");
         if (host is null || host.Content is not null) return;
 
-        host.Content = new LyricsPanelView { DataContext = vm.Lyrics };
+        var view = new LyricsPanelView { DataContext = vm.Lyrics };
+        // Discord 12-08: its lines follow the panel's dragged width; the plain background setting.
+        view.FollowPanelWidth();
+        view.SetPlainBackground(vm.Settings.LyricsPanelPlainBackground);
+        host.Content = view;
     }
 
     private LyricsPanelView? GetLyricsPanelView() =>
@@ -1174,10 +1335,130 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         var host = this.FindControl<ContentControl>("SettingsViewHost");
         if (host is null || host.Content is not null) return;
 
-        var view = new SettingsView { Background = Avalonia.Media.Brushes.Transparent };
-        view.CardSizeRequested += SizeSettingsCard;
+        _settingsBuildAhead?.Stop(); // opened before the next view was built ahead: built now
+        var settingsVm = (DataContext as MainWindowViewModel)?.Settings;
+        var view = SettingsViewForSheet(settingsVm is null ? null : SettingsLocator?.Build(settingsVm));
+        WireSettingsView(view);
         host.Content = view;
     }
+
+    /// <summary>
+    /// The Settings view asked to be let go (closed for a few minutes, see SettingsView.Release):
+    /// it leaves the sheet, and with it what its page visits built (styles, templates, composition
+    /// visuals of every page). The view locator's cache holds the sheet's view too and forgets it,
+    /// or it would live on. The next view is built ahead at idle, as at start-up, and joins the
+    /// sheet when it next opens (EnsureSettingsViewLoaded). False when the sheet holds no view or
+    /// shows it.
+    /// </summary>
+    internal bool ReleaseSettingsView()
+    {
+        var host = this.FindControl<ContentControl>("SettingsViewHost");
+        if (host?.Content is not SettingsView old || old.IsEffectivelyVisible) return false;
+        old.CardSizeRequested -= SizeSettingsCard;
+        old.ReleaseRequested -= OnSettingsViewReleaseRequested;
+        old.IsQuietMoment = null;
+        old.StopReleaseTimer();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        host.Content = null;
+        DebugLog.Write("Settings",
+            $"view let go in {Noctis.Helpers.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
+        if ((DataContext as MainWindowViewModel)?.Settings is { } settingsVm && SettingsLocator is { } locator)
+        {
+            locator.Forget(settingsVm.GetType());
+            ScheduleSettingsBuildAhead(host, locator, settingsVm);
+        }
+        // An idle app runs no full collection on its own: the old view sat in the heap for
+        // minutes (measured 12-01: private bytes unchanged 4 min after, -112 MB after a full
+        // collection). The idle trim collects it, and compacts only where no one can hear it.
+        MemoryTrim.RequestCompactAfterIdle("Settings released");
+        // GitHub #286: the layers and textures the sheet's pages drew stay in Skia's GPU cache
+        // (measured 12-14: 43 MB of cache, and 28 MB of private memory behind its atlases).
+        // GpuCacheTrim frees them once that trim's collection has dropped the old view.
+        return true;
+    }
+
+    private void OnSettingsViewReleaseRequested(object? sender, EventArgs e) => ReleaseSettingsView();
+
+    private Avalonia.Threading.DispatcherTimer? _settingsBuildAhead;
+
+    /// <summary>The view locator that holds the sheet's Settings view (the app's; tests give their own).</summary>
+    private Controls.CachedViewLocator? SettingsLocator => SettingsLocatorForTests ?? App.CachedLocator;
+
+    internal Controls.CachedViewLocator? SettingsLocatorForTests { get; set; }
+
+    /// <summary>How soon after the release the next view is first tried (then every
+    /// <see cref="SettingsView.ReleaseRetry"/>). Internal for tests.</summary>
+    internal static TimeSpan SettingsBuildAheadDelay = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// The next Settings view, built ahead as at start-up, at a moment nobody can see its
+    /// construction (one block of the UI thread, the size of the view's XAML): under the same rule
+    /// as the release (<see cref="IsQuietMomentNow"/>), looking again every 30 s. Opening Settings
+    /// before then builds it on the open, as a first open of a session does.
+    /// </summary>
+    private void ScheduleSettingsBuildAhead(ContentControl host, Controls.CachedViewLocator locator, SettingsViewModel settingsVm)
+    {
+        _settingsBuildAhead?.Stop();
+        var timer = new Avalonia.Threading.DispatcherTimer(Avalonia.Threading.DispatcherPriority.Background) { Interval = SettingsBuildAheadDelay };
+        timer.Tick += (_, _) =>
+        {
+            if (host.Content is not null) { timer.Stop(); return; }
+            if (!IsQuietMomentNow()) { timer.Interval = SettingsView.ReleaseRetry; return; }
+            timer.Stop();
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            locator.Build(settingsVm);
+            DebugLog.Write("Settings",
+                $"next view built ahead in {Noctis.Helpers.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
+        };
+        _settingsBuildAhead = timer;
+        timer.Start();
+    }
+
+    private void WireSettingsView(SettingsView view)
+    {
+        view.Background = Avalonia.Media.Brushes.Transparent;
+        view.CardSizeRequested += SizeSettingsCard;
+        view.ReleaseRequested += OnSettingsViewReleaseRequested;
+        view.IsQuietMoment = IsQuietMomentNow;
+    }
+
+    private long _lastInputTicks = Environment.TickCount64;
+
+    /// <summary>Test seam: what <see cref="IsQuietMomentNow"/> reads (null: the window's own state).</summary>
+    internal Func<QuietMoment.State>? QuietStateForTests { get; set; }
+
+    /// <summary>Now is a moment a short block of the UI thread cannot be seen (<see cref="QuietMoment"/>).</summary>
+    internal bool IsQuietMomentNow() => QuietMoment.IsQuiet(QuietStateForTests?.Invoke() ?? CurrentQuietState());
+
+    private QuietMoment.State CurrentQuietState()
+    {
+        var vm = DataContext as MainWindowViewModel;
+        var view = vm?.CurrentView;
+        var videoPlaying = false;
+        if (!IsInBackground)
+            foreach (var video in this.GetVisualDescendants().OfType<Controls.VideoBackdrop>())
+                if (video.IsActive && !video.IsPaused && video.IsEffectivelyVisible) { videoPlaying = true; break; }
+        return new QuietMoment.State(
+            WindowHidden: IsInBackground,
+            SinceInput: TimeSpan.FromMilliseconds(Environment.TickCount64 - _lastInputTicks),
+            Playing: vm?.Player.IsPlaying == true,
+            LyricsOnScreen: view is LyricsViewModel || vm?.IsLyricsPanelShown == true,
+            MiniPlayerLyricsOnScreen: _miniPlayer is { IsVisible: true, DataContext: MiniPlayerViewModel { IsLyricsForm: true } },
+            CoverFlowOnScreen: vm?.TopBar.IsCoverFlowMode == true || view is CoverFlowViewModel,
+            VisualizerOnScreen: view is VisualizerViewModel,
+            VideoPlaying: videoPlaying);
+    }
+
+    private void NoteInput(object? sender, RoutedEventArgs e) => _lastInputTicks = Environment.TickCount64;
+
+    /// <summary>
+    /// The sheet's Settings view: the one the startup warm-up built ahead (MainWindowViewModel posts
+    /// CachedLocator.Build for Settings) when it is free, so its construction stays off the first
+    /// open's click without a second Settings tree living next to the sheet's (8.6 MB managed and
+    /// ~10 MB private, measured 11-29). Internal for tests.
+    /// </summary>
+    internal static SettingsView SettingsViewForSheet(Control? prebuilt) =>
+        prebuilt is SettingsView { Parent: null } free ? free : new SettingsView();
 
     /// <summary>The Settings card's own MaxWidth/MaxHeight (MainWindow.axaml), read on first use.</summary>
     private Avalonia.Size? _settingsCardSize;
@@ -1208,6 +1489,11 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     {
         // Close queue popup on outside click (tunnel so it fires before button commands)
         AddHandler(PointerPressedEvent, OnGlobalPointerPressed, RoutingStrategies.Tunnel);
+
+        // Last pointer or key input, for QuietMoment (the Settings view is let go only when
+        // nobody touched the app for a while).
+        foreach (var routed in new RoutedEvent[] { PointerMovedEvent, PointerPressedEvent, PointerWheelChangedEvent, KeyDownEvent })
+            AddHandler(routed, NoteInput, RoutingStrategies.Tunnel, handledEventsToo: true);
 
         // Space = play/pause has to beat whatever currently holds focus. Avalonia's
         // Button treats Space as its keyboard "click" and marks KeyDown handled, so the
@@ -1276,10 +1562,66 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         // Every WindowState change also re-evaluates the fullscreen-lyrics sidebar
         // rule here — F11, Escape and WM-initiated transitions all funnel through
         // this one observer.
+        // GitHub #289: the window's own buttons while it is full screen (Windows and Linux; macOS
+        // full screen keeps its title bar at the top edge).
+        if (!OperatingSystem.IsMacOS()
+            && this.FindControl<Border>("FullScreenRevealEdge") is { } fullScreenEdge
+            && this.FindControl<Border>("FullScreenCaption") is { } fullScreenBar)
+            _fullScreenCaption = new FullScreenCaption(fullScreenEdge, fullScreenBar,
+                () => WindowState == WindowState.FullScreen, this.FindControl<Control>("CornerActions"));
+
+        // Discord 12-08: in full screen the pointer hides when it rests on the lyrics page, in
+        // Cover Flow (the top bar's Cover Flow page) or on the Albums page in its Cover Flow
+        // (carousel) layout (Settings > Lyrics > Hide the Mouse Pointer in Full Screen), never over
+        // the Settings sheet. On the Albums page only the carousel strip counts as the page: the
+        // top bar's buttons above it keep the pointer. The artist page's carousel does not count:
+        // it is one section of a long page that is scrolled and clicked around. Full screen and
+        // the window's activity it follows itself.
+        _pointerIdle = new FullScreenPointerIdle(this,
+            () => DataContext is MainWindowViewModel { Settings.FullScreenHideIdlePointer: true, IsSettingsModalOpen: false } pvm
+                  && (pvm.IsLyricsViewActive || pvm.CurrentView is CoverFlowViewModel
+                      || pvm.CurrentView is LibraryAlbumsViewModel { IsCarouselView: true }),
+            v => v is LyricsView or CoverFlowView or Noctis.Controls.AlbumCarousel);
+        if (DataContext is MainWindowViewModel idleVm)
+        {
+            idleVm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName is nameof(MainWindowViewModel.CurrentView) or nameof(MainWindowViewModel.IsSettingsModalOpen))
+                    _pointerIdle?.Sync();
+            };
+            // Grid / carousel switched on the Albums page (the top bar mirrors the page's layout).
+            idleVm.TopBar.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(TopBarViewModel.IsAlbumCarouselView)) _pointerIdle?.Sync();
+            };
+            idleVm.Settings.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(SettingsViewModel.FullScreenHideIdlePointer)) _pointerIdle?.Sync();
+            };
+        }
+
         PropertyChanged += (_, e) =>
         {
+            if (e.Property == IsVisibleProperty)
+                _fullScreenCaption?.Sync(announce: IsVisible);
             if (e.Property != WindowStateProperty)
                 return;
+            // Minimized from full screen or maximized (taskbar button, Win+D; to the tray with
+            // "Minimize to tray"): the tray and the mini player bring it back that way, not as
+            // a normal window.
+            if (WindowState == WindowState.Minimized)
+                _stateBeforeMinimized = e.OldValue is WindowState.FullScreen or WindowState.Maximized
+                    ? (WindowState)e.OldValue
+                    : WindowState.Normal;
+            _fullScreenCaption?.Sync(announce: IsVisible && e.OldValue is not WindowState.FullScreen);
+            // "Open in full screen" with a start minimized to the tray: full screen when first
+            // shown (GitHub #289), from the tray, the taskbar or a second launch alike.
+            if (_fullScreenWhenShown && e.OldValue is WindowState.Minimized && WindowState == WindowState.Normal)
+            {
+                _fullScreenWhenShown = false;
+                WindowState = WindowState.FullScreen;
+                return;
+            }
             UpdateImmersiveLyricsState();
             if (OperatingSystem.IsMacOS() && e.OldValue is WindowState.FullScreen)
                 ResyncMacSurfaceAfterFullScreen();
@@ -1296,6 +1638,9 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
         // Minimized, in the tray or behind the mini player for a while: let go of what only
         // pages nobody is looking at hold (see ScheduleBackgroundTrim).
+        // From here on the desktop reports its windows, and the working-set trim waits for the
+        // app to be in the background (see MemoryTrim.MayTrimWorkingSet).
+        MemoryTrim.SetAppInBackground(false);
         PropertyChanged += (_, e) =>
         {
             if (e.Property == WindowStateProperty || e.Property == IsVisibleProperty)
@@ -1317,21 +1662,59 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         };
     }
 
+    // True once the saved placement was applied before the window was shown; the settings
+    // load then leaves the window where it is (the user may already have moved it).
+    private bool _placementRestoredAtLaunch;
+
+    /// <summary>
+    /// Puts the window where it was last closed BEFORE it is shown, from the launch readers
+    /// (no settings load yet). Restoring only after the settings load showed the window on
+    /// the main monitor at the default size for the whole first layout, then moved it to
+    /// its saved monitor (measured 11-29: 1.5 s). Nothing saved yet: left to the settings load.
+    /// </summary>
+    internal void RestoreWindowPlacementAtLaunch(string dataDirectory)
+    {
+        var x = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowX), double.NaN);
+        var y = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowY), double.NaN);
+        var width = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowWidth), double.NaN);
+        var height = PersistenceService.ReadDoubleSettingAtLaunch(dataDirectory, nameof(AppSettings.WindowHeight), double.NaN);
+        if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height))
+            return;
+
+        var state = PersistenceService.ReadStringSettingAtLaunch(dataDirectory, nameof(AppSettings.MainWindowState));
+        ApplyWindowPlacement(width, height, x, y, state,
+            PersistenceService.ReadBoolSettingAtLaunch(dataDirectory, nameof(AppSettings.OpenInFullScreen)));
+        _placementRestoredAtLaunch = true;
+    }
+
     private void RestoreWindowPlacement(AppSettings settings)
     {
-        var width = settings.WindowWidth;
-        var height = settings.WindowHeight;
-        if (double.IsFinite(width) && double.IsFinite(height)
-            && width >= MinWidth && height >= MinHeight)
-        {
-            Width = width;
-            Height = height;
-        }
+        if (_placementRestoredAtLaunch) return;
+        ApplyWindowPlacement(settings.WindowWidth, settings.WindowHeight,
+            settings.WindowX, settings.WindowY, settings.MainWindowState, settings.OpenInFullScreen);
+    }
 
-        if (double.IsFinite(settings.WindowX) && double.IsFinite(settings.WindowY))
+    /// <summary>The state a minimized window is brought back to by the tray or the mini player.</summary>
+    private WindowState _stateBeforeMinimized = WindowState.Normal;
+
+    /// <summary>"Open in full screen" with the window started minimized to the tray: it goes
+    /// full screen when it is first shown.</summary>
+    private bool _fullScreenWhenShown;
+
+    private void ApplyWindowPlacement(double width, double height, double x, double y, string? state,
+        bool openFullScreen = false)
+    {
+        var sizeIsValid = double.IsFinite(width) && double.IsFinite(height)
+            && width >= MinWidth && height >= MinHeight;
+
+        // The position before the size. Moving onto a monitor with another scale makes the
+        // platform report the window's size again, and that report writes Width and Height
+        // back: a size set first was lost, and the window opened at its default size on
+        // every start (measured 11-29: saved 1584x961 on a 100% monitor next to a 125% main
+        // monitor came back as 1280x800).
+        if (double.IsFinite(x) && double.IsFinite(y))
         {
-            var restored = new PixelPoint(
-                (int)Math.Round(settings.WindowX), (int)Math.Round(settings.WindowY));
+            var restored = new PixelPoint((int)Math.Round(x), (int)Math.Round(y));
 
             // Only restore a position that still lands on a connected screen. A window
             // last closed on a secondary monitor persists negative or large-offset
@@ -1339,20 +1722,45 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             // because close-to-tray keeps the process alive the user had no way back
             // short of editing settings.json.
             if (IsPositionOnAScreen(restored, width, height))
+            {
+                // Manual: a window not shown yet would otherwise be centred when it opens.
+                WindowStartupLocation = WindowStartupLocation.Manual;
                 Position = restored;
+                // What a window opened maximized restores to, and what closing it maximized
+                // saves (it was never seen Normal, so nothing else records it).
+                _normalPosition = restored;
+                if (sizeIsValid) _normalSize = new Size(width, height);
+            }
             else
                 WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        }
+
+        if (sizeIsValid)
+        {
+            Width = width;
+            Height = height;
         }
 
         // Don't undo the pre-realize minimize when the app was launched to start hidden:
         // restoring the saved state here would flash the window open for the rest of
         // startup, which is the thing that minimize was for.
         if (!App.StartMinimizedAtLogin
-            && Enum.TryParse<WindowState>(settings.MainWindowState, out var savedState))
+            && Enum.TryParse<WindowState>(state, out var savedState))
         {
             WindowState = savedState is WindowState.Minimized or WindowState.FullScreen
                 ? WindowState.Normal
                 : savedState;
+        }
+
+        // GitHub #289 "Open in full screen": the state F11 gives, on the screen placed above.
+        // The saved state stays what leaving it returns to, and what closing it saves.
+        if (openFullScreen)
+        {
+            _preFullScreenState = Enum.TryParse<WindowState>(state, out var restoreTo) && restoreTo == WindowState.Maximized
+                ? WindowState.Maximized
+                : WindowState.Normal;
+            if (App.StartMinimizedAtLogin) _fullScreenWhenShown = true;
+            else WindowState = WindowState.FullScreen;
         }
     }
 
@@ -1633,7 +2041,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         ShowInTaskbar = true;
         Show();
         if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
+            WindowState = _stateBeforeMinimized;
         Activate();
     }
 
@@ -1652,7 +2060,7 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             // Session boundary: the process may be killed later without a
             // graceful shutdown (OS shutdown while in tray), so snapshot the
             // queue now for next launch's restore.
-            vm.Player.SaveQueueStateInBackground();
+            vm.Player.SaveQueueStateInBackground(immediate: true);
             // macOS fullscreen: hiding in place leaves a black, empty Space (see helper).
             LeaveMacFullScreenThen(Hide);
             return;
@@ -1761,6 +2169,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         _taskbar?.Dispose();
         _smtc?.Dispose();
         _smtc = null;
+        _win7MediaKeys?.Dispose();
+        _win7MediaKeys = null;
         _mpris?.Dispose();
         _mpris = null;
         _resumeWatcher?.Dispose();
@@ -1797,6 +2207,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
 
             if (_accentWindowTintGlassHandler != null)
                 App.AccentApplied -= _accentWindowTintGlassHandler;
+            if (_themeResourcesApplyingHandler != null)
+                App.ThemeResourcesApplying -= _themeResourcesApplyingHandler;
 
             if (_liquidGlassChangedHandler != null)
                 vm.Settings.LiquidGlassChanged -= _liquidGlassChangedHandler;
@@ -1859,9 +2271,12 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             if (e.PropertyName != nameof(PlayerViewModel.IsQueuePopupOpen)) return;
             if (vm.Player.IsQueuePopupOpen) ScheduleQueueScrollToCurrent();
 
-            // Queue popup and lyrics panel share the right edge — mutual exclusion.
+            // Queue popup and lyrics panel share the right edge — mutual exclusion. A kept-open
+            // panel (Discord 12-08) only steps aside meanwhile (MainWindowViewModel.IsLyricsPanelShown).
             if (vm.Player.IsQueuePopupOpen)
-                vm.IsLyricsPanelOpen = false;
+            {
+                if (!vm.Settings.LyricsPanelDocked) vm.IsLyricsPanelOpen = false;
+            }
             else _queueKeys?.Disarm();
             if (!vm.Player.IsQueuePopupOpen && _queueSelection is { Count: > 0 } selection)
             {
@@ -2539,6 +2954,8 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
             case ShortcutAction.ToggleMiniPlayer:
                 ToggleMiniPlayer();
                 return true;
+            case ShortcutAction.ToggleSidebar:
+                return vm.ToggleSidebarPinned();
             // With the Settings sheet up, Back / Forward close it (it is the page on top);
             // the Go-to keys close it and land on the page.
             case ShortcutAction.GoBack:
@@ -2626,8 +3043,13 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
         {
             vm.CloseSettingsCommand.Execute(null);
         }
-        else if (vm.IsLyricsPanelOpen)
+        else if (vm.IsArtistAboutOpen)
         {
+            vm.CloseArtistAboutCommand.Execute(null);
+        }
+        else if (vm.IsLyricsPanelShown && !vm.Settings.LyricsPanelDocked)
+        {
+            // A kept-open panel is part of the layout, not an overlay: Esc goes on to the queue / search.
             vm.IsLyricsPanelOpen = false;
         }
         else if (vm.Player.IsQueuePopupOpen)
@@ -2646,6 +3068,23 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     /// <summary>State to restore when leaving fullscreen, so a Maximized window comes
     /// back Maximized instead of Normal.</summary>
     private WindowState _preFullScreenState = WindowState.Normal;
+
+    /// <summary>GitHub #289: the full-screen window's own buttons (FullScreenCaption).</summary>
+    private FullScreenCaption? _fullScreenCaption;
+
+    /// <summary>Discord 12-08: the pointer hides when it rests in full screen (FullScreenPointerIdle).</summary>
+    private FullScreenPointerIdle? _pointerIdle;
+
+    /// <summary>Tests drive the pointer's idle timer.</summary>
+    internal FullScreenPointerIdle? PointerIdle => _pointerIdle;
+
+    private void OnExitFullScreenClick(object? sender, RoutedEventArgs e)
+    {
+        if (WindowState == WindowState.FullScreen) ToggleFullScreen();
+    }
+
+    /// <summary>The same close as the title bar's button: close to tray when that is on.</summary>
+    private void OnFullScreenCloseClick(object? sender, RoutedEventArgs e) => Close();
 
     private void ToggleFullScreen()
     {
@@ -3527,5 +3966,119 @@ public partial class MainWindow : Window, IPageKeyOverlayHost
     private void OnSettingsCardTapped(object? sender, TappedEventArgs e)
     {
         e.Handled = true;
+    }
+
+    // ── Artist About pop-up (owner 11-30) ──
+    // The Settings sheet's way of showing a sheet, on its scrim: the same live blur and stand-in
+    // (the Hole is this card's frost while it is up), the same retake hold while its text scrolls,
+    // the same SheetCover notices to what lies under it, the same 140 ms fade and scale.
+
+    private void InitializeArtistAboutSheet()
+    {
+        _aboutOverlay = this.FindControl<Border>("ArtistAboutOverlay");
+        _aboutSheet = this.FindControl<Panel>("ArtistAboutSheet");
+        _aboutCard = this.FindControl<Border>("ArtistAboutCard");
+        _aboutGlass = this.FindControl<Controls.GlassPanel>("ArtistAboutGlass");
+        _aboutView = this.FindControl<ArtistAboutSheetView>("ArtistAboutView");
+        if (_aboutCard != null) _settingsScrim?.HoldRetakesWhileScrolling(_aboutCard);
+        if (_aboutOverlay != null)
+            _aboutOverlay.SizeChanged += (_, e) => SizeArtistAboutSheet(e.NewSize.Height);
+    }
+
+    /// <summary>At most 80 % of the window's height (and inside its 24 px margins); the text scrolls
+    /// inside the card past that.</summary>
+    internal static double ArtistAboutMaxHeight(double windowHeight) =>
+        Math.Max(0, Math.Min(windowHeight * 0.8, windowHeight - 48));
+
+    private void SizeArtistAboutSheet(double height)
+    {
+        if (_aboutSheet != null && height > 0) _aboutSheet.MaxHeight = ArtistAboutMaxHeight(height);
+    }
+
+    private void OnArtistAboutPageChanged(MainWindowViewModel vm)
+    {
+        if (_aboutOverlay == null || _aboutView == null) return;
+        if (vm.ArtistAboutPage is { } page)
+        {
+            var reopened = _aboutOverlay.IsVisible;
+            _aboutView.DataContext = page;
+            _aboutView.ResetScroll();
+            if (!reopened) _aboutFocusReturn = FocusManager?.GetFocusedElement();
+            if (_settingsScrim != null) _settingsScrim.Hole = _aboutGlass;
+            SizeArtistAboutSheet(_aboutOverlay.Bounds.Height > 0 ? _aboutOverlay.Bounds.Height : Bounds.Height);
+            _aboutOverlay.IsVisible = true;
+            SetSettingsScrim(visible: true, opacity: null);
+            RevealArtistAboutSheet();
+            return;
+        }
+
+        // Mirror of the open, then out of the tree once the 140 ms transitions have played.
+        var closeEpoch = ++_aboutSheetEpoch;
+        if (!vm.IsSettingsModalOpen) SetSettingsScrim(visible: null, opacity: 0);
+        SetArtistAboutSheet(shown: false);
+        if (_aboutFocusReturn is Visual { IsEffectivelyVisible: true } back && back.IsAttachedToVisualTree())
+            (back as IInputElement)?.Focus();
+        _aboutFocusReturn = null;
+        Avalonia.Threading.DispatcherTimer.RunOnce(() =>
+        {
+            if (closeEpoch != _aboutSheetEpoch || DataContext is not MainWindowViewModel m || m.IsArtistAboutOpen) return;
+            if (_aboutOverlay != null) _aboutOverlay.IsVisible = false;
+            _aboutGlass?.ReleaseBackdropCopy(); // as the Settings card's frost
+            // A closed pop-up holds no page (the page may leave the history and be disposed).
+            if (_aboutView != null) _aboutView.DataContext = null;
+            if (!m.IsSettingsModalOpen)
+            {
+                SetSettingsScrim(visible: false, opacity: null);
+                _settingsScrim?.Release();
+                if (_settingsScrim != null) _settingsScrim.Hole = _settingsGlass;
+            }
+        }, TimeSpan.FromMilliseconds(150));
+    }
+
+    /// <summary>RevealSettingsSheet for the About pop-up: waits for the scrim (at most its budget,
+    /// normally a frame), then fades the scrim in and plays the card's entrance. A close in the
+    /// meantime wins.</summary>
+    private async void RevealArtistAboutSheet()
+    {
+        try
+        {
+            var epoch = ++_aboutSheetEpoch;
+            if (_settingsScrim is { HasSnapshot: false } scrim)
+                await scrim.PrepareAsync();
+            else
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Render);
+            if (epoch != _aboutSheetEpoch || DataContext is not MainWindowViewModel { IsArtistAboutOpen: true })
+                return;
+            SetSettingsScrim(visible: null, opacity: 1);
+            SetArtistAboutSheet(shown: true);
+            _aboutView?.FocusContent();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[MainWindow] About pop-up reveal failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Card fade/scale and its frost's, together (SetSettingsSheet's pair).</summary>
+    private void SetArtistAboutSheet(bool shown)
+    {
+        var scale = Avalonia.Media.Transformation.TransformOperations.Parse(shown ? "scale(1)" : "scale(0.96)");
+        if (_aboutCard != null)
+        {
+            _aboutCard.Opacity = shown ? 1 : 0;
+            _aboutCard.RenderTransform = scale;
+        }
+        if (_aboutGlass != null)
+        {
+            _aboutGlass.Fade = shown ? 1 : 0;
+            _aboutGlass.RenderTransform = scale;
+        }
+    }
+
+    // A click on the blurred app around the pop-up closes it; clicks in the card are its own
+    // (OnSettingsCardTapped).
+    private void OnArtistAboutBackdropTapped(object? sender, TappedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm) vm.CloseArtistAboutCommand.Execute(null);
     }
 }

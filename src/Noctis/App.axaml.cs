@@ -40,23 +40,19 @@ public partial class App : Application
     {
         AvaloniaXamlLoader.Load(this);
 
-        // On Windows, route popups/tooltips to the overlay layer (eliminates Windows 7 Win32 square corners
-        // around rounded cards and tooltips). Only MiniPlayer's large "MorePopup" menu uses a native popup
-        // so it can float beyond the miniplayer's compact bounds without clipping.
+        // On Windows, route popups/tooltips to the overlay layer when the anchor lives in a
+        // window with an OverlayLayer (eliminates Windows 7 Win32 square corners around rounded
+        // cards and tooltips). Native popups (MiniPlayer's "MorePopup", or tooltips hosted inside
+        // another native PopupRoot where no OverlayLayer exists) fall back cleanly without crashing.
         Popup.IsOpenProperty.Changed.AddClassHandler<Popup>((popup, e) =>
         {
             if (e.NewValue is true && OperatingSystem.IsWindows())
             {
                 var isMiniPlayerMenu = string.Equals(popup.Name, "MorePopup", StringComparison.Ordinal) ||
                                        (popup.Child is Border b && string.Equals(b.Name, "MenuCard", StringComparison.Ordinal));
-                if (isMiniPlayerMenu)
-                {
-                    popup.ShouldUseOverlayLayer = false;
-                }
-                else
-                {
-                    popup.ShouldUseOverlayLayer = true;
-                }
+                var anchor = popup.PlacementTarget as Visual ?? popup.Parent as Visual ?? popup;
+                var hasOverlayLayer = !isMiniPlayerMenu && OverlayLayer.GetOverlayLayer(anchor) != null;
+                popup.ShouldUseOverlayLayer = hasOverlayLayer;
             }
         });
 
@@ -161,6 +157,7 @@ public partial class App : Application
         {
             window.Opened -= LogRenderer;
             Helpers.FrameIntervalLog.StartIfAsked(window);
+            Helpers.ScrollBench.StartIfAsked(window);
             try
             {
                 // Which clock drives RequestAnimationFrame / transitions on this machine. Logged
@@ -185,10 +182,25 @@ public partial class App : Application
     {
         // The core rewrites cover files without knowing about the UI's bitmap cache.
         global::Noctis.Services.LibraryService.ArtworkFileReplaced += global::Noctis.Services.ArtworkCache.Invalidate;
+        // A cover written back at a path a control found empty (Clear Artwork Cache, then the heal).
+        global::Noctis.Services.PersistenceService.ArtworkSaved += global::Noctis.Services.ArtworkCache.FileWritten;
+        // Covers go into the cache as JPEG where that loses nothing to see (CoverCacheJpeg).
+        global::Noctis.Services.PersistenceService.CoverCacheEncoder = Noctis.Helpers.CoverCacheJpeg.Encode;
+        // A scan or a cover rebuild stores each cover as it came and has it re-encoded right after,
+        // in the background, instead of waiting for the encoder (12-14).
+        global::Noctis.Services.PersistenceService.CoverCacheDeferral = global::Noctis.Services.CoverCacheConverter.Enqueue;
         // Downscaled cover decodes kept on disk: a 3000px cover is decoded at full size once.
         ArtworkThumbnailCache.Enable(System.IO.Path.Combine(Noctis.Helpers.AppPaths.DataRoot, "cache", "artwork_thumbs"));
         // A few cover decodes at a time, so a grid glide leaves cores to the UI and render threads.
         CachedImage.MaxConcurrentDecodes = CachedImage.DesktopDecodeLimit(Environment.ProcessorCount);
+        // Test aid (no-op unless NOCTIS_NO_ACTIVATE=1): every window and dialog opens without
+        // taking the keyboard focus, so a scripted check on a second monitor never pulls the
+        // focus away from what the person at the computer is doing (a game, 12-06).
+        if (NoActivate)
+            Styles.Add(new Avalonia.Styling.Style(x => Avalonia.Styling.Selectors.Is<Window>(x))
+            {
+                Setters = { new Avalonia.Styling.Setter(Window.ShowActivatedProperty, false) },
+            });
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             Noctis.Services.StartupTrace.Mark("avalonia-initialized");
@@ -201,6 +213,8 @@ public partial class App : Application
             {
                 Noctis.Services.StartupTrace.Mark("starting-window-shown");
                 var starting = new StartingWindow();
+                if (NoActivate) starting.ShowActivated = false;
+                starting.OpenOnSavedMonitor(Noctis.Helpers.AppPaths.DataRoot);
                 desktop.MainWindow = starting;
                 Noctis.Helpers.AudioWarmupGate.RunWhenWarm(AudioWarmup!,
                     action => Avalonia.Threading.Dispatcher.UIThread.Post(action),
@@ -227,6 +241,8 @@ public partial class App : Application
 
         base.OnFrameworkInitializationCompleted();
     }
+
+    private static bool NoActivate => Environment.GetEnvironmentVariable("NOCTIS_NO_ACTIVATE") == "1";
 
     /// <summary>The audio player warm-up Program.Main starts before Avalonia; null in tests.</summary>
     public static Task? AudioWarmup { get; set; }
@@ -257,6 +273,7 @@ public partial class App : Application
             // (the settings load applies the stored one; until then the XAML classic shows).
             Noctis.Services.AppIconService.Attach();
             var mainWindow = new MainWindow(mainVm);
+            if (NoActivate) mainWindow.ShowActivated = false;
             Noctis.Services.StartupTrace.Mark("main-window-constructed");
 
             // Decide "start minimized to tray" before the window is realized. Avalonia
@@ -265,6 +282,10 @@ public partial class App : Application
             // load, the whole library JSON, the index rebuild, playlists and the queue
             // restore. On a large library that was seconds of a fully painted window on
             // screen at every login, which is exactly what the setting exists to prevent.
+            // Where the window was last closed, before it is shown: it used to open on the
+            // main monitor at the default size and jump once the settings load landed.
+            mainWindow.RestoreWindowPlacementAtLaunch(Noctis.Helpers.AppPaths.DataRoot);
+
             if (StartMinimizedAtLogin)
             {
                 mainWindow.WindowState = Avalonia.Controls.WindowState.Minimized;
@@ -273,6 +294,10 @@ public partial class App : Application
 
             desktop.MainWindow = mainWindow;
             AttachRenderDiagnostics(mainWindow);
+            // GitHub #286: what Skia's GPU cache no longer uses is given back while the app runs.
+            GpuCacheTrim.Install(mainWindow);
+            // Diagnostic (no-op unless NOCTIS_DRIVE names a folder): scripted navigation for memory runs.
+            MemoryProbeDriver.StartIfAsked(mainWindow, mainVm, Services!.GetRequiredService<ILibraryService>());
 
             // Background BPM/key analysis: kick a backfill pass after each library
             // update (initial scan, incremental rescans, imports), plus one now to
@@ -396,9 +421,37 @@ public partial class App : Application
     public static bool IsLightVariantTheme(string? themeName) =>
         themeName != null && LightVariantThemes.Contains(themeName);
 
+    /// <summary>The application whose resources SetTheme / SetAccent change: this one, except
+    /// in the headless theme-switch bench, which applies them to the test application its
+    /// windows resolve against.</summary>
+    internal Application ThemeHost
+    {
+        get => _themeHost ?? this;
+        set => _themeHost = value;
+    }
+    private Application? _themeHost;
+
     private ResourceInclude? _activeThemeOverlay;
     private Avalonia.Controls.ResourceDictionary? _activeCustomOverlay;
     private string? _activeAccentHex;
+    private readonly Dictionary<string, ResourceInclude> _themeOverlays = new(StringComparer.Ordinal);
+
+    /// <summary>The built-in theme overlay in place, null on Gray / Light or a custom theme (tests).</summary>
+    internal ResourceInclude? ActiveThemeOverlay => _activeThemeOverlay;
+
+    // The theme overlay (built-in, custom or pack) and the accent overlay on top of it: one
+    // merged entry of Application.Resources, so a switch swaps both with one notification.
+    private const int ThemePart = 0, AccentPart = 1;
+    private Noctis.Helpers.ResourceLayer? _themeLayer;
+
+    private Noctis.Helpers.ResourceLayer ThemeLayer()
+    {
+        _themeLayer ??= new Noctis.Helpers.ResourceLayer(2);
+        var merged = ThemeHost.Resources.MergedDictionaries;
+        if (!merged.Contains(_themeLayer))
+            merged.Add(_themeLayer);
+        return _themeLayer;
+    }
 
     /// <summary>
     /// Callback the SettingsViewModel registers so App can resolve a Custom:<id> theme name
@@ -455,17 +508,36 @@ public partial class App : Application
 
     private void SetThemeCore(string themeName)
     {
-        if (_activeThemeOverlay != null)
+        // One coalesced update (11-27): the parts change silently and the tree hears about it
+        // once, at EndUpdate, instead of once per overlay removed or added (3-4 walks of every
+        // control, each landing a half-switched state). The variant goes last, once the accent
+        // overlay is built for it, so what reacts to it already reads the new resources.
+        var layer = ThemeLayer();
+        var accentApplied = false;
+        layer.BeginUpdate();
+        try
         {
-            Resources.MergedDictionaries.Remove(_activeThemeOverlay);
-            _activeThemeOverlay = null;
+            accentApplied = ApplyThemeParts(layer, themeName);
+            if (layer.IsChangePending)
+                ThemeResourcesApplying?.Invoke(this, EventArgs.Empty);
         }
-        if (_activeCustomOverlay != null)
+        finally
         {
-            Resources.MergedDictionaries.Remove(_activeCustomOverlay);
-            _activeCustomOverlay = null;
+            layer.EndUpdate();
         }
+        if (accentApplied)
+            AccentApplied?.Invoke(this, EventArgs.Empty);
+    }
 
+    /// <summary>Raised inside a theme switch's resource update, once the new theme, accent and
+    /// variant are in place and before the tree is told: a window's overlay derived from them
+    /// (Liquid Glass) follows silently and rides on the same notification.</summary>
+    internal static event EventHandler? ThemeResourcesApplying;
+
+    /// <summary>Lays the theme's overlay, the accent overlay built for it and the theme variant;
+    /// true when the accent overlay was rebuilt.</summary>
+    private bool ApplyThemeParts(Noctis.Helpers.ResourceLayer layer, string themeName)
+    {
         // Custom themes
         if (themeName != null && themeName.StartsWith("Custom:", StringComparison.Ordinal))
         {
@@ -475,7 +547,7 @@ public partial class App : Application
             {
                 var derived = Noctis.Services.ThemeDerivation.Derive(def);
 
-                RequestedThemeVariant =
+                var variant =
                     derived.TryGetValue("__BaseVariant", out var v) && (string)v == "Light"
                         ? Avalonia.Styling.ThemeVariant.Light
                         : Avalonia.Styling.ThemeVariant.Dark;
@@ -486,14 +558,11 @@ public partial class App : Application
                     if (key.StartsWith("__")) continue;
                     rd[key] = value;
                 }
-                Resources.MergedDictionaries.Add(rd);
-                _activeCustomOverlay = rd;
 
-                // Custom themes drive their own accent — push it through the SetAccent
-                // path so the accent palette (Dark1/2/3, Light1/2/3, MenuFlyout hovers,
-                // etc.) is generated and overlaid the same way as for built-in themes.
-                SetAccent(def.AccentHex);
-                return;
+                // Custom themes drive their own accent — it goes through the same accent path
+                // so the accent palette (Dark1/2/3, Light1/2/3, MenuFlyout hovers, etc.) is
+                // generated and overlaid the same way as for built-in themes.
+                return LayThemeParts(layer, rd, null, rd, variant, def.AccentHex);
             }
             // Unknown id falls through to default handling (Gray).
             themeName = ThemeGray;
@@ -507,23 +576,25 @@ public partial class App : Application
             if (theme != null)
             {
                 var resources = Noctis.Services.Plugins.PackThemeBuilder.Build(theme);
-                RequestedThemeVariant = theme.IsLight ? Avalonia.Styling.ThemeVariant.Light : Avalonia.Styling.ThemeVariant.Dark;
+                // The variant is the page's, as for a custom theme (the derivation's sentinel): a
+                // pack that flags Dark on a white page got Fluent's white text on it.
+                var packLight = resources.TryGetValue("__BaseVariant", out var pv) && pv is string packVariant
+                    ? packVariant == "Light"
+                    : theme.IsLight;
+                var variant = packLight ? Avalonia.Styling.ThemeVariant.Light : Avalonia.Styling.ThemeVariant.Dark;
                 var rd = new Avalonia.Controls.ResourceDictionary();
                 foreach (var (key, value) in resources)
                 {
                     if (key.StartsWith("__")) continue;
                     rd[key] = value;
                 }
-                Resources.MergedDictionaries.Add(rd);
-                _activeCustomOverlay = rd;
                 // The user's accent (seeded from the theme's accent when it was picked) wins.
-                SetAccent(_activeAccentHex ?? theme.AccentHex);
-                return;
+                return LayThemeParts(layer, rd, null, rd, variant, _activeAccentHex ?? theme.AccentHex);
             }
             themeName = ThemeGray;
         }
 
-        RequestedThemeVariant = IsLightVariantTheme(themeName)
+        var builtInVariant = IsLightVariantTheme(themeName)
             ? Avalonia.Styling.ThemeVariant.Light
             : Avalonia.Styling.ThemeVariant.Dark;
 
@@ -536,17 +607,34 @@ public partial class App : Application
             _ => null
         };
 
-        if (overlayUri != null)
-        {
-            var include = new ResourceInclude((Uri?)null) { Source = new Uri(overlayUri) };
-            Resources.MergedDictionaries.Add(include);
-            _activeThemeOverlay = include;
-        }
+        // One instance per overlay, kept: switching back to a theme re-uses it (no reload), and
+        // re-applying the theme on screen changes nothing at all.
+        ResourceInclude? include = null;
+        if (overlayUri != null && !_themeOverlays.TryGetValue(overlayUri, out include))
+            _themeOverlays[overlayUri] = include = new ResourceInclude((Uri?)null) { Source = new Uri(overlayUri) };
 
         // Theme overlays redefine AccentColorBrush et al. — re-apply the user's accent
         // last so it always wins, regardless of theme.
-        if (_activeAccentHex != null)
-            SetAccent(_activeAccentHex);
+        return LayThemeParts(layer, include, include, null, builtInVariant, _activeAccentHex);
+    }
+
+    private bool LayThemeParts(Noctis.Helpers.ResourceLayer layer, IResourceProvider? overlay,
+        ResourceInclude? builtIn, Avalonia.Controls.ResourceDictionary? custom,
+        Avalonia.Styling.ThemeVariant variant, string? accentHex)
+    {
+        layer[ThemePart] = overlay;
+        _activeThemeOverlay = builtIn;
+        _activeCustomOverlay = custom;
+
+        var accentApplied = false;
+        if (accentHex != null)
+        {
+            _activeAccentHex = accentHex;
+            accentApplied = ApplyAccentOverlay(ParseAccent(accentHex), variant == Avalonia.Styling.ThemeVariant.Light, variant);
+        }
+
+        ThemeHost.RequestedThemeVariant = variant;
+        return accentApplied;
     }
 
     // ── Accent palette ────────────────────────────────────────────
@@ -612,6 +700,10 @@ public partial class App : Application
     };
 
     private ResourceDictionary? _activeAccentOverlay;
+    private (Color Color, bool IsLight, Avalonia.Styling.ThemeVariant? Variant, bool Tint, IResourceProvider? Theme)? _accentOverlayInputs;
+
+    /// <summary>The accent overlay in place (tests).</summary>
+    internal IResourceDictionary? ActiveAccentOverlay => _activeAccentOverlay;
 
     /// <summary>
     /// Raised after the accent overlay is swapped, so .cs-driven controls that captured
@@ -626,37 +718,65 @@ public partial class App : Application
     /// </summary>
     public void SetAccent(string hex)
     {
-        if (!TryParseHex(hex, out var color))
-            color = Color.Parse("#E74856");
-
+        var color = ParseAccent(hex);
         _activeAccentHex = hex;
+
+        var isLight = ThemeHost.RequestedThemeVariant == Avalonia.Styling.ThemeVariant.Light;
+        var variant = ThemeHost.ActualThemeVariant;
+        // The overlay in place already is this accent on this theme ("Accent follows album
+        // art" and a theme switch re-apply the accent on screen): nothing to swap or re-read.
+        if (AccentOverlayIsFor(color, isLight, variant))
+            return;
 
         // With the window tint on an accent change recolours the backgrounds too: land it in
         // one frame, like a theme switch, instead of hover transitions lerping through it.
+        var applied = false;
         if (TintWindowWithAccent)
-            RunWithTransitionsSuppressed(MainWindowOrNull(), () => ApplyAccentOverlay(color));
+            RunWithTransitionsSuppressed(MainWindowOrNull(), () => applied = ApplyAccentOverlay(color, isLight, variant));
         else
-            ApplyAccentOverlay(color);
+            applied = ApplyAccentOverlay(color, isLight, variant);
 
-        AccentApplied?.Invoke(this, EventArgs.Empty);
+        if (applied)
+            AccentApplied?.Invoke(this, EventArgs.Empty);
     }
 
-    private void ApplyAccentOverlay(Color color)
+    private static Color ParseAccent(string? hex) =>
+        TryParseHex(hex, out var color) ? color : Color.Parse("#E74856");
+
+    private bool AccentOverlayIsFor(Color color, bool isLight, Avalonia.Styling.ThemeVariant? variant) =>
+        _activeAccentOverlay != null && _themeLayer != null
+        && _accentOverlayInputs == (color, isLight, variant, TintWindowWithAccent, _themeLayer[ThemePart]);
+
+    /// <summary>Builds the accent overlay and lays it in the theme layer (one notification, or
+    /// none inside a theme switch, which notifies once for both); false when the overlay in place
+    /// was built from the same inputs.</summary>
+    private bool ApplyAccentOverlay(Color color, bool isLight, Avalonia.Styling.ThemeVariant? variant)
     {
-        if (_activeAccentOverlay != null)
+        if (AccentOverlayIsFor(color, isLight, variant))
+            return false;
+
+        var layer = ThemeLayer();
+        layer.BeginUpdate();
+        try
         {
-            Resources.MergedDictionaries.Remove(_activeAccentOverlay);
-            _activeAccentOverlay = null;
+            // Out first: the window tint reads the theme's own surfaces.
+            layer[AccentPart] = null;
+            var rd = Helpers.AccentPalette.Build(color, isLight);
+            // A custom / pack theme's page is not the page the palette assumes.
+            if (_activeCustomOverlay != null)
+                Noctis.Services.ThemeDerivation.FitAccentToPage(rd, _activeCustomOverlay, isLight);
+            if (TintWindowWithAccent)
+                Noctis.Services.AccentWindowTint.AddTo(rd, ThemeHost, variant, color, isLight);
+
+            layer[AccentPart] = rd;
+            _activeAccentOverlay = rd;
+            _accentOverlayInputs = (color, isLight, variant, TintWindowWithAccent, layer[ThemePart]);
         }
-
-        var isLight = RequestedThemeVariant == Avalonia.Styling.ThemeVariant.Light;
-        var rd = Helpers.AccentPalette.Build(color, isLight);
-        // Read with the previous accent overlay already removed: the theme's own surfaces.
-        if (TintWindowWithAccent)
-            Noctis.Services.AccentWindowTint.AddTo(rd, this, ActualThemeVariant, color, isLight);
-
-        Resources.MergedDictionaries.Add(rd);
-        _activeAccentOverlay = rd;
+        finally
+        {
+            layer.EndUpdate();
+        }
+        return true;
     }
 
     private Avalonia.Controls.Window? MainWindowOrNull() =>

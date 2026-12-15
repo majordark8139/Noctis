@@ -47,6 +47,8 @@ public partial class SidebarView : UserControl
         // A right-click in the empty part of the playlist area: the PLAYLISTS header's menu.
         NavScroller.AddHandler(PointerPressedEvent, OnNavScrollerPointerPressed);
         DataContextChanged += OnDataContextChanged;
+        // A row made anew while the Settings sheet is open gets its mark too.
+        NavList.ContainerPrepared += (_, _) => ApplySettingsSheetOpen();
         SearchPopupContent.AddHandler(KeyDownEvent, OnSearchCapsuleKeyDown, RoutingStrategies.Tunnel);
         DetachedFromVisualTree += (_, _) =>
         {
@@ -87,6 +89,20 @@ public partial class SidebarView : UserControl
             SyncSelectionFromViewModel();
         else if (e.PropertyName == nameof(SidebarViewModel.TopBar))
             AttachTopBar(_vm?.TopBar);
+        else if (e.PropertyName == nameof(SidebarViewModel.IsSettingsSheetOpen))
+            ApplySettingsSheetOpen();
+    }
+
+    /// <summary>The Settings row holds its hover look while the sheet is open (style
+    /// "sheet-open"): every row is checked, so a rebuilt list never keeps a stale mark.</summary>
+    internal void ApplySettingsSheetOpen()
+    {
+        var open = _vm?.IsSettingsSheetOpen == true;
+        foreach (var item in NavList.Items)
+        {
+            if (item is NavItem nav && NavList.ContainerFromItem(nav) is { } row)
+                row.Classes.Set("sheet-open", open && nav.Key == "settings");
+        }
     }
 
     // TopBar is assigned to the sidebar VM after composition, so (re)subscribe
@@ -464,6 +480,10 @@ public partial class SidebarView : UserControl
     private bool StartPlaylistDrag(PointerEventArgs e)
     {
         if (_vm == null || _dragItem == null) return false;
+        // Sorted: the sort places every playlist, so a dropped one jumped straight back (12-13).
+        // As a folder here and a song on a sorted playlist page: no drag, the press stays a click.
+        // "Move to Folder" in the row's menu still files it.
+        if (_vm.PlaylistsSortMode != PlaylistOrder.Default) return false;
         var source = _vm.SidebarRows.IndexOf(_dragItem);
         if (source < 0 || PlaylistList.ContainerFromIndex(source) is not ListBoxItem row) return false;
 
@@ -485,6 +505,9 @@ public partial class SidebarView : UserControl
     private bool StartFolderDrag(PointerEventArgs e)
     {
         if (_vm == null || _dragItem == null) return false;
+        // Sorted (GitHub #285): a folder's place comes from the sort, a drag could not move it.
+        // The press stays a click, as below.
+        if (_vm.PlaylistsSortMode != PlaylistOrder.Default) return false;
         // A folder with no other folder or loose playlist has nowhere to go: the press stays
         // a click (folds / unfolds on release).
         var blocks = TopLevelBlocks();

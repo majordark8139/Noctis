@@ -1,0 +1,196 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="using:Noctis.Localization"
+        xmlns:vm="using:Noctis.ViewModels"
+        xmlns:controls="using:Noctis.Controls"
+        x:Class="Noctis.Views.BulkDiscogsGenresDialog"
+        x:DataType="vm:BulkDiscogsGenresViewModel"
+        Title="{loc:T DiscogsGenres.Title}"
+        CanResize="False"
+        SystemDecorations="None"
+        TransparencyLevelHint="Transparent"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+
+    <Window.Styles>
+        <Style Selector="Border.job-row">
+            <Setter Property="Margin" Value="0,0,0,4" />
+            <Setter Property="Padding" Value="14,8" />
+            <Setter Property="CornerRadius" Value="14" />
+        </Style>
+        <Style Selector="TextBlock.status.failed">
+            <Setter Property="Foreground" Value="{DynamicResource ErrorTextBrush}" />
+        </Style>
+        <!-- An album tick before Find (nothing proposed yet) is plainly off, not a faint 0.6
+             that read as clickable (owner 11-26); the status line says to press Find. -->
+        <Style Selector="CheckBox.dg-row-tick:disabled">
+            <Setter Property="Opacity" Value="0.3" />
+        </Style>
+        <Style Selector="TextBlock.dg-label">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Opacity" Value="0.65" />
+        </Style>
+        <!-- Find / Stop in the header: quiet pills as tall as the round buttons. -->
+        <Style Selector="Button.dg-head-pill">
+            <Setter Property="Height" Value="34" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="14,0" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+    </Window.Styles>
+
+    <!-- GitHub #267: the rounded pill pop-up (PillDialogHost), as Find Lyrics / Animated Artwork. -->
+    <controls:PillDialogHost>
+
+    <Grid Width="680" MaxHeight="760" RowDefinitions="Auto,Auto,*,Auto">
+
+        <Border Grid.Row="0" Padding="28,22,28,14"
+                BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
+                BorderThickness="0,0,0,1">
+            <!-- Owner 12-12: the other pop-ups' header. Find is a labelled pill (a lookup, not a
+                 confirm; Stop with a turning ring while it runs), Apply the round check (grey until
+                 an album with a change is ticked), the X closes (hides a running library lookup). -->
+            <Grid ColumnDefinitions="*,12,Auto">
+                <StackPanel Grid.Column="0" Spacing="4" VerticalAlignment="Center">
+                    <TextBlock x:Name="TitleText" Text="{Binding TitleText}" FontSize="18" FontWeight="Bold"
+                               TextTrimming="CharacterEllipsis" />
+                    <!-- Owner 12-12: the Discogs credit (the API terms want it next to the data) is
+                         the line under the title; it opens discogs.com. -->
+                    <Button x:Name="AttributionButton" Padding="0" Background="Transparent" BorderThickness="0" Cursor="Hand"
+                            HorizontalAlignment="Left" Command="{Binding OpenDiscogsCommand}"
+                            AutomationProperties.Name="{loc:T DiscogsGenres.Attribution}">
+                        <TextBlock x:Name="SubtitleText" Text="{loc:T DiscogsGenres.Attribution}" FontSize="12.5" Opacity="0.65" />
+                    </Button>
+                </StackPanel>
+                <StackPanel x:Name="HeaderActions" Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                    <Button x:Name="StartButton" Classes="pill-secondary dg-head-pill"
+                            Command="{Binding StartCommand}" IsEnabled="{Binding CanStart}"
+                            IsVisible="{Binding !IsRunning}">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <controls:LineIcon Data="{StaticResource MenuLineSearch}" Width="14" Height="14"
+                                               StrokeThickness="3.2" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource AccentColorBrush}" />
+                            <TextBlock Text="{Binding StartText}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="StopButton" Classes="pill-secondary dg-head-pill"
+                            Command="{Binding StopCommand}" IsVisible="{Binding IsRunning}">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <controls:LoadingSpinner Width="14" Height="14" Thickness="1.8" VerticalAlignment="Center"
+                                                     Foreground="{DynamicResource AccentColorBrush}"
+                                                     IsActive="{Binding IsRunning}" />
+                            <TextBlock Text="{loc:T BulkLyrics.Stop}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ApplyButton" Classes="pill-primary pill-round pill-round-save"
+                            Command="{Binding ApplyCommand}" IsEnabled="{Binding CanApply}"
+                            ToolTip.Tip="{loc:T DiscogsGenres.Apply}"
+                            AutomationProperties.Name="{loc:T DiscogsGenres.Apply}">
+                        <Path Classes="pill-glyph" Data="M2.5,8.2 L6.3,11.9 L13.5,4.1"
+                              Stroke="{Binding $parent[Button].Foreground}" />
+                    </Button>
+                    <Button x:Name="CloseButton" Classes="pill-secondary pill-round"
+                            Command="{Binding CancelCommand}"
+                            ToolTip.Tip="{Binding CloseText}"
+                            AutomationProperties.Name="{Binding CloseText}">
+                        <Path Classes="pill-glyph" Data="M3.5,3.5 L12.5,12.5 M12.5,3.5 L3.5,12.5"
+                              Stroke="{Binding $parent[Button].Foreground}" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Options: source, how many, master or release, add or replace. -->
+        <StackPanel Grid.Row="1" Spacing="6" Margin="28,12,28,4" IsEnabled="{Binding CanChangeOptions}">
+            <Grid ColumnDefinitions="*,12,*">
+                <StackPanel Grid.Column="0" Spacing="4">
+                    <TextBlock Classes="dg-label" Text="{loc:T DiscogsGenres.Use}" />
+                    <ComboBox x:Name="SourceBox" Classes="pill-field" HorizontalAlignment="Stretch"
+                              ItemsSource="{Binding SourceOptions}" SelectedIndex="{Binding SourceIndex}"
+                              AutomationProperties.Name="{loc:T DiscogsGenres.Use}" />
+                </StackPanel>
+                <StackPanel Grid.Column="2" Spacing="4">
+                    <TextBlock Classes="dg-label" Text="{loc:T DiscogsGenres.Max}" />
+                    <ComboBox x:Name="MaxBox" Classes="pill-field" HorizontalAlignment="Stretch"
+                              ItemsSource="{Binding MaxOptions}" SelectedIndex="{Binding MaxIndex}"
+                              AutomationProperties.Name="{loc:T DiscogsGenres.Max}" />
+                </StackPanel>
+            </Grid>
+            <CheckBox x:Name="ReleaseBox" Classes="metadata-pill-checkbox" FontSize="12.5" IsChecked="{Binding UseRelease}"
+                      Content="{loc:T DiscogsGenres.UseRelease}" />
+            <CheckBox x:Name="AddBox" Classes="metadata-pill-checkbox" FontSize="12.5" IsChecked="{Binding AddToExisting}"
+                      Content="{loc:T DiscogsGenres.AddToExisting}" />
+        </StackPanel>
+
+        <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" Padding="28,8,28,8">
+            <ItemsControl ItemsSource="{Binding Rows}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:BulkDiscogsGenresViewModel+Row">
+                        <Border Classes="job-row pill-well">
+                            <Grid ColumnDefinitions="Auto,*,Auto">
+                                <!-- Ticked rows are written by Apply. -->
+                                <CheckBox Grid.Column="0" Classes="metadata-pill-checkbox dg-row-tick" IsChecked="{Binding IsIncluded}"
+                                          IsEnabled="{Binding CanInclude}" VerticalAlignment="Center" Margin="0,0,8,0"
+                                          AutomationProperties.Name="{Binding Title}" />
+                                <StackPanel Grid.Column="1" Spacing="1">
+                                    <DockPanel HorizontalAlignment="Left">
+                                        <Border DockPanel.Dock="Right" Classes="explicit-badge compact" Margin="6,0,0,0" VerticalAlignment="Center" IsVisible="{Binding IsExplicit}">
+                                            <TextBlock Text="E" Classes="explicit-badge-text compact" FontSize="8" Opacity="0.9" />
+                                        </Border>
+                                        <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding Subtitle}" FontSize="11" Opacity="0.55" TextTrimming="CharacterEllipsis" />
+                                    <!-- Now → proposed -->
+                                    <TextBlock FontSize="11.5" Opacity="0.8" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"
+                                               ToolTip.Tip="{Binding CurrentText}">
+                                        <Run Text="{loc:T DiscogsGenres.Now}" FontWeight="SemiBold" />
+                                        <Run Text=" " />
+                                        <Run Text="{Binding CurrentText}" />
+                                    </TextBlock>
+                                    <TextBlock FontSize="11.5" TextTrimming="CharacterEllipsis" IsVisible="{Binding HasMatch}"
+                                               Foreground="{DynamicResource AccentColorBrush}" ToolTip.Tip="{Binding ProposedText}">
+                                        <Run Text="{loc:T DiscogsGenres.New}" FontWeight="SemiBold" />
+                                        <Run Text=" " />
+                                        <Run Text="{Binding ProposedText}" />
+                                    </TextBlock>
+                                    <!-- The Discogs record it came from; opens its page. -->
+                                    <Button Classes="link" Padding="0" Margin="0,1,0,0" Background="Transparent" BorderThickness="0"
+                                            Cursor="Hand" HorizontalAlignment="Left" IsVisible="{Binding HasMatch}"
+                                            Command="{Binding $parent[ItemsControl].((vm:BulkDiscogsGenresViewModel)DataContext).OpenMatchCommand}"
+                                            CommandParameter="{Binding}"
+                                            ToolTip.Tip="{loc:T DiscogsGenres.OpenOnDiscogs}"
+                                            AutomationProperties.Name="{loc:T DiscogsGenres.OpenOnDiscogs}">
+                                        <TextBlock Text="{Binding MatchText}" FontSize="11" Opacity="0.55"
+                                                   TextDecorations="Underline" TextTrimming="CharacterEllipsis" />
+                                    </Button>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="8,0,0,0">
+                                    <TextBlock Classes="status" Classes.failed="{Binding Failed}" Text="{Binding Status}" FontSize="11" Opacity="0.7" VerticalAlignment="Center" />
+                                    <PathIcon Data="{StaticResource CheckmarkIcon}" Width="12" Height="12"
+                                              Foreground="{DynamicResource AccentColorBrush}" IsVisible="{Binding Succeeded}" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+
+        <!-- Under the list: the progress bar while a lookup runs, and a line only when the whole
+             run went wrong (owner 12-12: no "Press Find…", no "1 failed"; each row says its own
+             outcome). Collapses to nothing otherwise. -->
+        <StackPanel Grid.Row="3" Margin="28,2,28,18" Spacing="8">
+            <ProgressBar Value="{Binding Progress}" Minimum="0" Maximum="1" Height="4" CornerRadius="2"
+                         IsVisible="{Binding IsRunning}" />
+            <TextBlock x:Name="ProblemText" Text="{Binding ProblemMessage}" FontSize="12.5"
+                       Foreground="{DynamicResource ErrorTextBrush}" TextWrapping="Wrap"
+                       IsVisible="{Binding ProblemMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        </StackPanel>
+    </Grid>
+    </controls:PillDialogHost>
+</Window>

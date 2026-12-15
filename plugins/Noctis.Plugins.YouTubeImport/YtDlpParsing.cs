@@ -22,6 +22,19 @@ public sealed record YouTubeTrackInfo(
     public string DurationText => Duration is { } d
         ? (d.TotalHours >= 1 ? d.ToString(@"h\:mm\:ss") : d.ToString(@"m\:ss"))
         : string.Empty;
+
+    /// <summary>The song's place on its album, when it came from an album playlist
+    /// (<see cref="YtDlpParsing.IsAlbumPlaylistId"/>); null otherwise: no track number is written.</summary>
+    public int? TrackNumber { get; init; }
+}
+
+/// <summary>A YouTube playlist as yt-dlp lists it: one shallow entry per video, in playlist order.</summary>
+/// <param name="TotalCount">How many videos YouTube says it holds; more than <paramref name="Entries"/>
+/// when the list was cut at <see cref="YtDlpParsing.MaxPlaylistEntries"/> or holds removed videos.</param>
+public sealed record YouTubePlaylist(string Id, string Title, string Uploader, int TotalCount, IReadOnlyList<YouTubeTrackInfo> Entries)
+{
+    /// <summary>The list stops at the cap with more videos behind it.</summary>
+    public bool IsCut => Entries.Count >= YtDlpParsing.MaxPlaylistEntries && TotalCount > Entries.Count;
 }
 
 /// <summary>
@@ -96,6 +109,60 @@ public static partial class YtDlpParsing
 
     public static string WatchUrl(string id) => "https://www.youtube.com/watch?v=" + id;
 
+    // ── Playlists ─────────────────────────────────────────────────────────────
+
+    /// <summary>The most videos of one playlist the window lists (and "Download all" takes).</summary>
+    public const int MaxPlaylistEntries = 1000;
+
+    private static readonly Regex s_playlistUrlRegex = new(
+        @"^(?:https?://)?(?:www\.|m\.|music\.)?youtube\.com/playlist\?(?:[^#\s]*&)?list=([A-Za-z0-9_-]{10,})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static Regex PlaylistUrlRegex() => s_playlistUrlRegex;
+
+    private static readonly Regex s_listParamRegex = new(
+        @"[?&]list=([A-Za-z0-9_-]{10,})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static Regex ListParamRegex() => s_listParamRegex;
+
+    /// <summary>A playlist's own page (<c>youtube.com/playlist?list=…</c>, also music. and m.). Before
+    /// 1.0.5 such a link matched no rule and was run as a text search.</summary>
+    public static bool LooksLikePlaylistUrl(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && PlaylistUrlRegex().IsMatch(text.Trim());
+
+    /// <summary>The <c>list=</c> id of a playlist page or of a video link opened from a playlist, else null.</summary>
+    public static string? ExtractPlaylistId(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        var text = url.Trim();
+        if (!LooksLikePlaylistUrl(text) && !LooksLikeYouTubeUrl(text)) return null;
+        var m = ListParamRegex().Match(text);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    /// <summary>
+    /// A "mix" or radio: an endless list YouTube makes up from one video (<c>RD…</c>), not a
+    /// playlist somebody put together. <c>RDCLAK…</c> is a YouTube Music playlist with an end.
+    /// </summary>
+    public static bool IsMixPlaylistId(string? id) =>
+        id is not null && id.StartsWith("RD", StringComparison.Ordinal) && !id.StartsWith("RDCLAK", StringComparison.Ordinal);
+
+    /// <summary>An album on YouTube Music (<c>OLAK5uy_…</c>): its order is the album's track order.</summary>
+    public static bool IsAlbumPlaylistId(string? id) =>
+        id is not null && id.StartsWith("OLAK5uy_", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The playlist a pasted video link was opened from (<c>watch?v=…&amp;list=…</c>), or null: the
+    /// link gives its one video as before, and the window offers the rest. Never a mix.
+    /// </summary>
+    public static string? PlaylistOfVideoLink(string? url)
+    {
+        if (!LooksLikeYouTubeUrl(url)) return null;
+        var id = ExtractPlaylistId(url);
+        return id is null || IsMixPlaylistId(id) ? null : id;
+    }
+
+    public static string PlaylistUrl(string id) => "https://www.youtube.com/playlist?list=" + id;
+
     // ── Arguments ─────────────────────────────────────────────────────────────
 
     public static IReadOnlyList<string> VersionArgs() => new[] { "--version" };
@@ -116,6 +183,20 @@ public static partial class YtDlpParsing
     public static IReadOnlyList<string> InfoArgs(string url, string? jsRuntime = null)
     {
         var args = new List<string> { "--dump-json", "--no-playlist", "--no-warnings", "--skip-download" };
+        AddJsRuntime(args, jsRuntime);
+        args.Add(url);
+        return args;
+    }
+
+    /// <summary>Lists a playlist's videos without opening each one (about a second per 100).</summary>
+    public static IReadOnlyList<string> PlaylistArgs(string url, int limit, string? jsRuntime = null)
+    {
+        limit = Math.Clamp(limit, 1, MaxPlaylistEntries);
+        var args = new List<string>
+        {
+            "--dump-json", "--flat-playlist", "--no-warnings", "--skip-download", "--ignore-errors",
+            "--yes-playlist", "--playlist-end", limit.ToString(CultureInfo.InvariantCulture),
+        };
         AddJsRuntime(args, jsRuntime);
         args.Add(url);
         return args;
@@ -307,6 +388,50 @@ public static partial class YtDlpParsing
         return list;
     }
 
+    /// <summary>What YouTube shows in place of a video that was removed or made private.</summary>
+    private static readonly string[] GoneTitles = { "[Private video]", "[Deleted video]" };
+
+    /// <summary>
+    /// Parses <see cref="PlaylistArgs"/> output: one entry per line, each carrying the playlist's
+    /// name and size. Removed and private videos are left out, a video listed twice is kept once.
+    /// Null when no line is a video (not a playlist, or an empty or private one).
+    /// </summary>
+    public static YouTubePlaylist? ParsePlaylist(string ndjson, string? fallbackId = null)
+    {
+        if (string.IsNullOrWhiteSpace(ndjson)) return null;
+        var entries = new List<YouTubeTrackInfo>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string? id = null, title = null, uploader = null;
+        var total = 0;
+        foreach (var raw in ndjson.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line[0] != '{') continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var e = doc.RootElement;
+                if (e.ValueKind != JsonValueKind.Object) continue;
+                id ??= Str(e, "playlist_id");
+                title ??= Str(e, "playlist_title") ?? Str(e, "playlist");
+                uploader ??= Str(e, "playlist_uploader") ?? Str(e, "playlist_channel");
+                if (total == 0 && e.TryGetProperty("playlist_count", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var n) && n > 0) total = n;
+                var info = FromElement(e);
+                if (info is null || GoneTitles.Contains(info.Title, StringComparer.OrdinalIgnoreCase) || !seen.Add(info.Id)) continue;
+                var index = e.TryGetProperty("playlist_index", out var pi) && pi.ValueKind == JsonValueKind.Number && pi.TryGetInt32(out var i) && i > 0 ? i : (int?)null;
+                entries.Add(info with { TrackNumber = index });
+            }
+            catch (JsonException) { }
+        }
+        if (entries.Count == 0) return null;
+        id ??= fallbackId ?? string.Empty;
+        // Only an album's order is a track order: a playlist somebody made numbers nothing.
+        if (!IsAlbumPlaylistId(id))
+            for (var i = 0; i < entries.Count; i++) entries[i] = entries[i] with { TrackNumber = null };
+        return new YouTubePlaylist(id, string.IsNullOrWhiteSpace(title) ? "Playlist" : title!.Trim(), uploader?.Trim() ?? string.Empty,
+            Math.Max(total, entries.Count), entries);
+    }
+
     private static YouTubeTrackInfo? FromElement(JsonElement e)
     {
         if (e.ValueKind != JsonValueKind.Object) return null;
@@ -469,6 +594,14 @@ public static partial class YtDlpParsing
             ? Math.Clamp(p, 0, 100)
             : null;
     }
+
+    /// <summary>
+    /// yt-dlp started converting the download with ffmpeg (<c>[ExtractAudio] Destination: …</c>):
+    /// the download's percent is done and nothing reports how far the conversion is. Not the
+    /// <c>[ExtractAudio] Not converting audio …</c> line of a file already in the right format.
+    /// </summary>
+    public static bool IsConversionLine(string? line)
+        => line is not null && line.StartsWith("[ExtractAudio] Destination:", StringComparison.Ordinal);
 
     private static readonly Regex _speedRegex = new(@"at\s+([\d.]+)(B|KiB|MiB|GiB)/s", RegexOptions.Compiled);
     private static Regex SpeedRegex() => _speedRegex;

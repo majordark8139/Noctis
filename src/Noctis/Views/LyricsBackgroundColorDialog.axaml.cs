@@ -15,7 +15,7 @@ namespace Noctis.Views;
 /// The lyrics page's Background Color pop-up (Artwork / Solid / Gradient and their swatches),
 /// in the shared rounded pill shell. It works on the page's own LyricsViewModel: every pick
 /// runs the same command the old strip under the player bar ran, so the page behind repaints
-/// at once and the choice is saved as before. Nothing is pending, so Done, Escape and a click
+/// at once and the choice is saved as before. Nothing is pending, so the X, Escape and a click
 /// outside the card all just close.
 /// </summary>
 public partial class LyricsBackgroundColorDialog : Window
@@ -57,6 +57,12 @@ public partial class LyricsBackgroundColorDialog : Window
     private LyricsViewModel? _watched;
     private int _pickGeneration;
 
+    /// <summary>The wait between the last pick and the re-take (Task.Delay). Tests swap in a
+    /// wait they end themselves: timing it by the wall clock made "nothing while picking"
+    /// depend on how long the test thread's next frames took (a slow frame under load ran past
+    /// the 150 ms and the re-take landed inside the check).</summary>
+    internal Func<TimeSpan, Task> RetakeDelay { get; set; } = Task.Delay;
+
     private void WatchPicks(LyricsViewModel? vm)
     {
         if (_watched != null) _watched.PropertyChanged -= OnPickChanged;
@@ -70,7 +76,7 @@ public partial class LyricsBackgroundColorDialog : Window
             or nameof(LyricsViewModel.IsColorModeSolid) or nameof(LyricsViewModel.IsColorModeGradient))) return;
         // Only the last of a quick run of picks re-takes it (and none once closed).
         var generation = ++_pickGeneration;
-        await Task.Delay(BackdropRetakeDelay);
+        await RetakeDelay(BackdropRetakeDelay);
         if (generation != _pickGeneration || _watched is null) return;
         await Host.RefreshBackdropAsync();
     }
@@ -134,7 +140,7 @@ public partial class LyricsBackgroundColorDialog : Window
         base.OnKeyDown(e);
     }
 
-    private void OnDoneClick(object? sender, RoutedEventArgs e) => Close();
+    private void OnCloseClick(object? sender, RoutedEventArgs e) => Close();
 
     private void OnBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
     {

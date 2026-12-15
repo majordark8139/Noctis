@@ -68,6 +68,19 @@ public class KaraokeWordText : TextBlock
     public static readonly StyledProperty<WordTiming?> WordProperty =
         AvaloniaProperty.Register<KaraokeWordText, WordTiming?>(nameof(Word));
 
+    /// <summary>A followed held note's letters are composition visuals of their own (the phone,
+    /// the default). False (the desktop) keeps them drawn into the word every frame of the hold,
+    /// pixel for pixel as a bound word draws them (the compositor's pose lands a soft edge pixel
+    /// a quarter pixel apart at a few poses, KaraokeWordFollowTests).</summary>
+    public static readonly StyledProperty<bool> ComposeLettersProperty =
+        AvaloniaProperty.Register<KaraokeWordText, bool>(nameof(ComposeLetters), true);
+
+    /// <summary>This word is the held-note glow under its word (BaseOpacity 0): following a
+    /// <see cref="Word"/>, it shows only for a held note and takes the hold's bell
+    /// (<see cref="EmphasisGlow.Opacity"/>) as its opacity, what the template bound before.</summary>
+    public static readonly StyledProperty<bool> IsHeldNoteGlowProperty =
+        AvaloniaProperty.Register<KaraokeWordText, bool>(nameof(IsHeldNoteGlow));
+
     /// <summary>Front position through the word (driven by <see cref="LyricsTimeline"/>): 0..1
     /// inside it, beyond either end on a neighbour of the current word, sentinels far away.</summary>
     public double Progress { get => _word?.Progress ?? GetValue(ProgressProperty); set => SetValue(ProgressProperty, value); }
@@ -88,6 +101,8 @@ public class KaraokeWordText : TextBlock
     /// right. Such a word is always drawn in one piece.</summary>
     public bool RightToLeft { get => GetValue(RightToLeftProperty); set => SetValue(RightToLeftProperty, value); }
     public WordTiming? Word { get => GetValue(WordProperty); set => SetValue(WordProperty, value); }
+    public bool ComposeLetters { get => GetValue(ComposeLettersProperty); set => SetValue(ComposeLettersProperty, value); }
+    public bool IsHeldNoteGlow { get => GetValue(IsHeldNoteGlowProperty); set => SetValue(IsHeldNoteGlowProperty, value); }
 
     // The word followed while in the visual tree (see WordProperty).
     private WordTiming? _word;
@@ -137,6 +152,7 @@ public class KaraokeWordText : TextBlock
     {
         base.OnPropertyChanged(change);
         if (change.Property == WordProperty) Follow(_attached ? Word : null);
+        else if (change.Property == IsHeldNoteGlowProperty) FollowGlow();
         else OnValueChanged(change.Property);
     }
 
@@ -166,6 +182,9 @@ public class KaraokeWordText : TextBlock
         IsEmphasis = word.IsEmphasis;
         HeldDurationMs = word.HeldDurationMs;
         IsLastInLine = word.IsLastInLine;
+        // A Persian word fills from its right (#269); the desktop binds this, the phone follows it.
+        RightToLeft = word.IsRightToLeft;
+        FollowGlow();
         OnValueChanged(ProgressProperty);
         OnValueChanged(LiftProperty);
         OnValueChanged(EmphasisMsProperty);
@@ -177,8 +196,29 @@ public class KaraokeWordText : TextBlock
         {
             case nameof(WordTiming.Progress): OnValueChanged(ProgressProperty); break;
             case nameof(WordTiming.Lift): OnValueChanged(LiftProperty); break;
-            case nameof(WordTiming.EmphasisMs): OnValueChanged(EmphasisMsProperty); break;
+            case nameof(WordTiming.EmphasisMs):
+                if (IsHeldNoteGlow) ApplyGlowOpacity();
+                OnValueChanged(EmphasisMsProperty);
+                break;
+            // A line's direction can be set after its cells are built (LyricLine.SetRightToLeft).
+            case nameof(WordTiming.IsRightToLeft): RightToLeft = _word!.IsRightToLeft; break;
         }
+    }
+
+    /// <summary>The held-note glow of a followed word: shown under a held note only, at the
+    /// hold's bell (bound in the template before, with a binding per value per glow).</summary>
+    private void FollowGlow()
+    {
+        if (!IsHeldNoteGlow || _word is not { } word) return;
+        IsVisible = word.IsEmphasis;
+        ApplyGlowOpacity();
+    }
+
+    private void ApplyGlowOpacity()
+    {
+        var word = _word!;
+        var ms = word.EmphasisMs;
+        Opacity = double.IsNaN(ms) ? 0.0 : EmphasisGlow.Opacity(ms, word.HeldDurationMs, word.IsLastInLine, word.EmphasisCharCount);
     }
 
     /// <summary>What a change of <paramref name="p"/> redraws or moves.</summary>
@@ -277,7 +317,7 @@ public class KaraokeWordText : TextBlock
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        LyricsWordEffect.Changed += OnEffectChanged;
+        LyricsWordEffect.Show(this);
         _dirty = true;
         _attached = true;
         Follow(Word);
@@ -286,7 +326,7 @@ public class KaraokeWordText : TextBlock
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnDetachedFromVisualTree(e);
-        LyricsWordEffect.Changed -= OnEffectChanged;
+        LyricsWordEffect.Hide(this);
         _attached = false;
         Follow(null);
         _appliedLift = 0;   // the next attach brings a new composition visual
@@ -297,7 +337,8 @@ public class KaraokeWordText : TextBlock
         _lettersFor = -1;   // rebuilt with the pieces at the next measure
     }
 
-    private void OnEffectChanged(object? sender, EventArgs e)
+    /// <summary>The lyrics effect changed (<see cref="LyricsWordEffect.Set"/>).</summary>
+    internal void OnEffectChanged()
     {
         _dirty = true;
         if (_word != null) InvalidateMeasure();
@@ -315,6 +356,40 @@ public class KaraokeWordText : TextBlock
     /// <summary>Tests: pieces drawn (1 = the word in one piece) and the effect's mode.</summary>
     internal int PieceCount { get { EnsurePieces(); return _pieces.Count; } }
     internal WordDrawMode EffectMode { get { EnsurePieces(); return _effect is null ? WordDrawMode.Native : _mode; } }
+
+    /// <summary>
+    /// How far right of the text origin a right-to-left word is drawn: to the right end of its
+    /// cell, so its trailing space (the gap to the next word in reading order) falls on its left
+    /// and the line's first word meets the line's right edge (#269).
+    /// </summary>
+    private double RightToLeftOffset
+    {
+        get
+        {
+            var scale = Avalonia.Layout.LayoutHelper.GetLayoutScale(this);
+            var padding = Avalonia.Layout.LayoutHelper.RoundLayoutThickness(Padding, scale, scale);
+            return Math.Max(0, Bounds.Width - padding.Left - padding.Right - _glyphWidth);
+        }
+    }
+
+    /// <summary>Where the word's glyphs start and end in this control, as drawn (LyricWrapPanel
+    /// aligns rows by them).</summary>
+    internal (double Left, double Right) GlyphSpan
+    {
+        get
+        {
+            if (_dirty)
+            {
+                EnsurePieces();
+                UpdateStops();
+            }
+            var left = TextOrigin().X + (RightToLeft ? RightToLeftOffset : 0);
+            return (left, left + _glyphWidth);
+        }
+    }
+
+    /// <summary>Tests: the layout the word (in one piece) is drawn from.</summary>
+    internal TextLayout? WordLayout { get { EnsurePieces(); return _pieces.Count == 1 ? _pieces[0].Layout : null; } }
 
     /// <summary>Tests: every piece was last drawn in one colour (no gradient).</summary>
     internal bool DrawnUniform => _pieces.Count > 0 && _pieces.TrueForAll(p => p.DrawnUniform);
@@ -406,7 +481,7 @@ public class KaraokeWordText : TextBlock
 
         var sweep = (Text ?? string.Empty).TrimEnd();
         var typeface = new Typeface(FontFamily, FontStyle, FontWeight, FontStretch);
-        using var word = new TextLayout(sweep, typeface, FontSize, Brushes.White);
+        using var word = new TextLayout(sweep, typeface, FontSize, Brushes.White, flowDirection: ParagraphOf(sweep));
         _glyphWidth = word.WidthIncludingTrailingWhitespace;
         _layoutHeight = word.Height;
         _effect = null;
@@ -450,6 +525,15 @@ public class KaraokeWordText : TextBlock
         }
     }
 
+    /// <summary>
+    /// The paragraph direction a word is laid out in: its own, by its first letter. In a
+    /// left-to-right paragraph Avalonia gives a joiner (ZWNJ, ZWJ) the paragraph's level, not its
+    /// neighbours', and the halves of "می‌خواهم" on either side of it were drawn swapped
+    /// ("خواهم‌می", #269); in a right-to-left one they keep their order.
+    /// </summary>
+    internal static FlowDirection ParagraphOf(string text) =>
+        Noctis.Helpers.RightToLeftScript.StartsRightToLeft(text) ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+
     private Piece MakePiece(string text, Typeface typeface, double x, double width)
     {
         // Absolute endpoints across the piece's own advance: stop offsets are then plain
@@ -463,9 +547,9 @@ public class KaraokeWordText : TextBlock
         var solid = new SolidColorBrush(Colors.White);
         return new Piece
         {
-            Layout = new TextLayout(text, typeface, FontSize, brush),
+            Layout = new TextLayout(text, typeface, FontSize, brush, flowDirection: ParagraphOf(text)),
             Brush = brush,
-            SolidLayout = new TextLayout(text, typeface, FontSize, solid),
+            SolidLayout = new TextLayout(text, typeface, FontSize, solid, flowDirection: ParagraphOf(text)),
             Solid = solid,
             X = x,
             Width = Math.Max(1, width),
@@ -609,7 +693,8 @@ public class KaraokeWordText : TextBlock
     /// <summary>Makes, keeps or removes the letter visuals to match the pieces (never while drawing).</summary>
     private void SyncLetters()
     {
-        var want = _attached && !_dirty && _word != null && _perLetter && !Posed && LyricsWordEffect.Current is null && _pieces.Count > 1;
+        var want = _attached && !_dirty && _word != null && _perLetter && !Posed && LyricsWordEffect.Current is null && _pieces.Count > 1
+                   && ComposeLetters;
         if (!want)
         {
             if (_letters.Count == 0) return;
@@ -710,6 +795,7 @@ public class KaraokeWordText : TextBlock
             UpdateStops();
         }
         if (_pieces.Count == 0 || _glyphWidth <= 0) return;
+        if (RightToLeft) origin = new Point(origin.X + RightToLeftOffset, origin.Y);
 
         if (Posed)
         {
@@ -751,7 +837,7 @@ public class KaraokeWordText : TextBlock
             }
             return;
         }
-        if (_word != null && _perLetter && !Posed && LyricsWordEffect.Current is null)
+        if (_word != null && _perLetter && !Posed && LyricsWordEffect.Current is null && ComposeLetters)
             // Built after this frame (never while drawing); drawn here until then.
             Avalonia.Threading.Dispatcher.UIThread.Post(SyncLetters, Avalonia.Threading.DispatcherPriority.Render);
 

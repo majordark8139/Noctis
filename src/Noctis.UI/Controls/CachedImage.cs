@@ -122,6 +122,24 @@ public class CachedImage : Image
         set => SetValue(ClearOnSourceChangeProperty, value);
     }
 
+    public static readonly StyledProperty<bool> ForgetReplacedProperty =
+        AvaloniaProperty.Register<CachedImage, bool>(nameof(ForgetReplaced));
+
+    /// <summary>
+    /// For the now-playing covers (the lyrics page, the mini player): a cover this image
+    /// stops showing while it stays on screen (the next song's, another size of the same one)
+    /// is taken out of the cache once nobody else shows it (<see cref="ArtworkCache.ReleaseAndForget"/>),
+    /// instead of staying resident as an ordinary cache entry. Each song change left one there,
+    /// and with the lyrics page open they filled the cache's whole byte budget (GitHub #270).
+    /// Leaving the visual tree releases as usual, so a page shown again finds its cover cached.
+    /// Not for lists or grids: their covers come back as they scroll.
+    /// </summary>
+    public bool ForgetReplaced
+    {
+        get => GetValue(ForgetReplacedProperty);
+        set => SetValue(ForgetReplacedProperty, value);
+    }
+
     private int _loadGeneration;
     private readonly object _generationLock = new();
     /// <summary>The cache bitmap currently acquired on behalf of this control.</summary>
@@ -235,6 +253,7 @@ public class CachedImage : Image
         base.OnAttachedToVisualTree(e);
         _attached = true;
         ArtworkCache.Invalidated += OnArtworkInvalidated;
+        ArtworkCache.FolderInvalidated += OnArtworkFolderInvalidated;
         ArtworkCache.ClearingForTests += OnCacheClearingForTests;
         UiScale.Changed += OnUiScaleChanged;
         if (PixelExact)
@@ -251,6 +270,7 @@ public class CachedImage : Image
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         ArtworkCache.Invalidated -= OnArtworkInvalidated;
+        ArtworkCache.FolderInvalidated -= OnArtworkFolderInvalidated;
         ArtworkCache.ClearingForTests -= OnCacheClearingForTests;
         UiScale.Changed -= OnUiScaleChanged;
         _attached = false;
@@ -296,9 +316,27 @@ public class CachedImage : Image
         _slotHeight = height;
         _arrangedScaling = scaling;
         var result = base.ArrangeOverride(finalSize);
-        if (width > 0 && (_pendingLoad || _loadedForUnknownSize || (changed && !string.IsNullOrEmpty(SourcePath))))
+        // First arrange of a load that waited for its width, with the cover already cached:
+        // show it now, inside this layout pass. A Loaded post runs after the frame is drawn,
+        // so every cover of a freshly shown page (the playlist page: hero, backdrop, rows,
+        // artists) was drawn empty for one frame and then popped in, a flicker the owner saw
+        // on every open (12-11). A miss still waits for the post: its decode is sized from
+        // the size the layout ends on, not from a size it passes through.
+        if (width > 0 && _pendingLoad && _attached && IsCachedNow())
+            OnArranged();
+        else if (width > 0 && (_pendingLoad || _loadedForUnknownSize || (changed && !string.IsNullOrEmpty(SourcePath))))
             Dispatcher.UIThread.Post(OnArranged, DispatcherPriority.Loaded);
         return result;
+    }
+
+    /// <summary>A bitmap LoadCore would paint at once: the requested width, or any width.</summary>
+    private bool IsCachedNow()
+    {
+        var path = SourcePath;
+        if (string.IsNullOrEmpty(path)) return false;
+        var width = RequestedWidth();
+        return ArtworkCache.TryGet(path, width, PixelExact) != null
+               || ArtworkCache.TryGetAnyWidth(path, width, out _, PixelExact) != null;
     }
 
     private void OnArranged()
@@ -384,7 +422,10 @@ public class CachedImage : Image
         var previous = _held;
         _held = bitmap;
         Source = bitmap;
-        if (previous is not null) ArtworkCache.Release(previous);
+        if (previous is null) return;
+        // _attached is already false while detaching: that release keeps the cover cached.
+        if (ForgetReplaced && _attached) ArtworkCache.ReleaseAndForget(previous);
+        else ArtworkCache.Release(previous);
     }
 
     // Tests only (ArtworkCache.ClearForTests): the bitmap shown is about to be disposed.
@@ -412,6 +453,16 @@ public class CachedImage : Image
         });
     }
 
+    /// <summary>Settings › Clear Artwork Cache: every cover under the folder is gone at once.</summary>
+    private void OnArtworkFolderInvalidated(string folder)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (ArtworkCache.IsUnder(SourcePath, folder))
+                OnSourcePathChanged();
+        });
+    }
+
     private void OnSourcePathChanged()
     {
         var path = SourcePath;
@@ -435,7 +486,8 @@ public class CachedImage : Image
         // A container in a virtualized list gets its DataContext (and so its
         // SourcePath) before it is arranged. Loading right away would size the
         // request for the cap; the first arrange (OnArranged) starts the load with
-        // the real width instead, in the same frame. The Background post is the
+        // the real width instead (inside that layout pass when the cover is cached, see
+        // ArrangeOverride; a Loaded post runs after the frame is drawn). The Background post is the
         // safety net for a control that is never arranged with a width of its own:
         // it loads at the cap.
         if (_slotWidth <= 0)
@@ -513,6 +565,8 @@ public class CachedImage : Image
         else if (ClearOnSourceChange && !showingThisCover)
             SetSource(null);
 
+        var pendingEpoch = Volatile.Read(ref _pendingEpoch);
+        Interlocked.Increment(ref _pendingLoads);
         try
         {
             var bitmap = await Task.Run(() => DecodeGated(path, decodeWidth, generation, exact));
@@ -535,12 +589,62 @@ public class CachedImage : Image
             }
             finally
             {
-                ArtworkCache.Release(bitmap);
+                // A now-playing cover whose decode landed after the next one was asked for
+                // (a song skipped, or a size the layout had only for a moment) is never shown:
+                // keeping it cached is the same waste ForgetReplaced exists to avoid.
+                if (!isCurrentGeneration && ForgetReplaced) ArtworkCache.ReleaseAndForget(bitmap);
+                else ArtworkCache.Release(bitmap);
             }
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[CachedImage] Failed to load artwork '{path}': {ex.Message}");
+        }
+        finally
+        {
+            // Not a load the tests gave up on (see WaitForLoadsForTests): its count is gone already.
+            if (pendingEpoch == Volatile.Read(ref _pendingEpoch))
+                Interlocked.Decrement(ref _pendingLoads);
+        }
+    }
+
+    /// <summary>
+    /// Cache-miss loads started and not yet landed (decode queued or running, or its result not
+    /// yet handed to the control on the UI thread). Tests read it: a decode runs on a below-normal
+    /// pool thread, which a busy machine can leave waiting far longer than any fixed settle time.
+    /// </summary>
+    internal static int PendingLoads => Volatile.Read(ref _pendingLoads);
+    private static int _pendingLoads;
+    /// <summary>Bumped when the tests give up on the loads still pending; a load started before
+    /// that no longer counts when it ends.</summary>
+    private static int _pendingEpoch;
+
+    /// <summary>
+    /// Tests (<see cref="ArtworkCache.ClearForTests"/>): waits until every load started so far has
+    /// landed, pumping the UI thread when called on it (a load ends there). A test class swaps the
+    /// static <see cref="ArtworkCache.DecoderOverride"/>; a load the previous test started (a
+    /// control on a window it never closed, a decode a busy machine left waiting) used to land in
+    /// the next test's decoder and its counts.
+    /// </summary>
+    internal static void WaitForLoadsForTests(TimeSpan budget)
+    {
+        var deadline = Environment.TickCount64 + (long)budget.TotalMilliseconds;
+        while (PendingLoads > 0 && Environment.TickCount64 < deadline)
+        {
+            if (Dispatcher.UIThread.CheckAccess()) Dispatcher.UIThread.RunJobs();
+            Thread.Sleep(5);
+        }
+
+        // Still pending after the whole budget: a load whose end can no longer arrive. The
+        // headless test session gives each test a new dispatcher, and a load still decoding when
+        // its test ended resumes on the old one, which nothing runs any more. Its count stayed up
+        // for the rest of the run, and every later call here waited out its full budget: in a full
+        // suite run (11-30) four such loads, left by four tests in the first minutes, turned each
+        // cover test after them into a 60-120 s test. Give up on them once.
+        if (PendingLoads > 0)
+        {
+            Interlocked.Increment(ref _pendingEpoch);
+            Interlocked.Exchange(ref _pendingLoads, 0);
         }
     }
 

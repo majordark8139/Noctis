@@ -1432,7 +1432,7 @@ public partial class LibraryAlbumsViewModel : ViewModelBase, ISearchable, IDispo
     {
         var albums = SelectionOr(album);
         if (albums.Count == 0) return;
-        var tracks = albums.SelectMany(a => a.Tracks ?? new()).ToList();
+        var tracks = Helpers.AlbumTile.PlaylistTracks(albums);
         if (tracks.Count == 0) return;
         await _sidebar.CreatePlaylistWithTracksAsync(tracks);
         ConsumeCtrlSelection();
@@ -1520,6 +1520,15 @@ public partial class LibraryAlbumsViewModel : ViewModelBase, ISearchable, IDispo
         await MetadataHelper.OpenBulkLyricsDialog(tracks, remove: false);
     }
 
+    /// <summary>GitHub #267: the album (or the Ctrl-selection it is in) → Get Genres from Discogs.</summary>
+    [RelayCommand]
+    private async Task DiscogsGenresAlbum(Album album)
+    {
+        var tracks = SelectionOr(album).SelectMany(a => a.Tracks ?? new()).Distinct().ToList();
+        ConsumeCtrlSelection();
+        await MetadataHelper.OpenDiscogsGenresDialog(tracks);
+    }
+
     /// <summary>Asks for the grouped album's name and album artist (test seam; the two-field prompt).</summary>
     internal Func<string, string, string?, string, string?, string?, string?, Task<(string First, string Second)?>> PromptGroupTarget { get; set; }
         = Views.TextPromptDialog.ShowTwoAsync;
@@ -1551,10 +1560,13 @@ public partial class LibraryAlbumsViewModel : ViewModelBase, ISearchable, IDispo
 
         var tracks = albums.SelectMany(a => a.Tracks).ToList();
         var (name, artist) = AlbumGrouping.SuggestGroupTarget(tracks);
+        var promptHint = Loc.T("GroupAlbums.Hint", albums.Count, tracks.Count);
+        // Discord 12-01: albums that number songs alike each become a disc (AlbumGrouping.PlanDiscs).
+        if (AlbumGrouping.WouldAssignDiscs(tracks)) promptHint += " " + Loc.T("GroupAlbums.HintDiscs");
         var answer = await PromptGroupTarget(Loc.T("GroupAlbums.Title"),
             Loc.T("GroupAlbums.AlbumName"), name,
             Loc.T("GroupAlbums.AlbumArtist"), artist,
-            Loc.T("GroupAlbums.Hint", albums.Count, tracks.Count),
+            promptHint,
             Loc.T("GroupAlbums.Confirm"));
         if (answer is not { } target || !Track.IsRealAlbumName(target.First) || string.IsNullOrWhiteSpace(target.Second))
             return;
@@ -1564,6 +1576,24 @@ public partial class LibraryAlbumsViewModel : ViewModelBase, ISearchable, IDispo
             await ShowGroupNotice(new Views.ConfirmationRequest(
                 Loc.T("GroupAlbums.NotWritten", result.UnwrittenFiles.Count), Loc.T("GroupAlbums.Title"),
                 Details: result.UnwrittenFiles.Take(8).ToList(), InfoOnly: true));
+    }
+
+    /// <summary>Undo Grouping: whether the album (or the Ctrl-selection it is in) holds songs a
+    /// Group into One Album / Move to Album changed that can be put back (the rule every album
+    /// menu uses, <see cref="UndoGroupingFlow.CanUndo(IEnumerable{Album})"/>).</summary>
+    public bool CanUndoGrouping(Album album) => UndoGroupingFlow.CanUndo(SelectionOr(album));
+
+    /// <summary>
+    /// Undo Grouping (Discord 11-27): the album's (or the Ctrl-selection's) songs a grouping
+    /// changed go back to the albums and tags they had before, in the library and the files,
+    /// after a confirmation naming how many songs go back to which albums (<see cref="UndoGroupingFlow"/>).
+    /// </summary>
+    [RelayCommand]
+    private async Task UndoGrouping(Album album)
+    {
+        var albums = SelectionOr(album);
+        ConsumeCtrlSelection();
+        await UndoGroupingFlow.RunAsync(albums, _library, ShowGroupNotice);
     }
 
     private Action<string>? _viewArtistAction;

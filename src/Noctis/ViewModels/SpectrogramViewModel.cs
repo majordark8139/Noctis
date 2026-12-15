@@ -35,27 +35,34 @@ public sealed partial class SpectrogramViewModel : ObservableObject, IDisposable
     private static readonly Analyzer DefaultAnalyzer = (ffmpeg, track, columns, progress, ct) =>
         SpectrogramRenderer.ComputeAsync(ffmpeg, track.FilePath, track.SampleRate, track.Duration, columns, progress, ct);
 
+    /// <summary>The fake-24-bit check: true = 16-bit audio padded, null = can't tell.
+    /// <see cref="BitDepthProbe.IsPadded16BitAsync"/> in the app; tests swap in a fake.</summary>
+    internal delegate Task<bool?> BitProbe(string ffmpegPath, Track track, CancellationToken ct);
+
+    private static readonly BitProbe DefaultBitProbe = (ffmpeg, track, ct) =>
+        BitDepthProbe.IsPadded16BitAsync(ffmpeg, track.FilePath, track.BitsPerSample, track.Duration, ct);
+
     private readonly Track _track;
     private readonly IAudioConverterService _converter;
     private readonly Analyzer _analyze;
+    private readonly BitProbe _bitProbe;
     private readonly CancellationTokenSource _cts = new();
     private bool _started;
     private bool _disposed;
 
     public string Title => string.IsNullOrWhiteSpace(_track.Title) ? Path.GetFileName(_track.FilePath) : _track.Title;
 
+    /// <summary>Shows the "E" badge after the title, as the track lists do.</summary>
+    public bool IsExplicit => _track.IsExplicit;
+
     /// <summary>"Artist · Album", leaving out whichever part is blank (an untagged file used
     /// to read " · Album" with a dangling separator).</summary>
     public string Subtitle => string.Join(" · ",
         new[] { _track.Artist, _track.Album }.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
 
-    /// <summary>The stream facts as short chips: format, sample rate, bit depth, bitrate,
-    /// duration — each only when known.</summary>
+    /// <summary>The stream facts as short chips: format, sample rate, bit depth, and a lossy
+    /// file's bitrate — each only when known.</summary>
     public IReadOnlyList<string> TechChips { get; }
-
-    /// <summary>How the plot is made, de-emphasised in the footer (was the tail of the
-    /// header's one run-on info line).</summary>
-    public string AnalysisCaption => Loc.T("Spectrogram.AnalysisCaption", SpectrogramRenderer.FftSize);
 
     [ObservableProperty] private IImage? _image;
     [ObservableProperty] private bool _isBusy = true;
@@ -64,6 +71,22 @@ public sealed partial class SpectrogramViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _progressText = Loc.T("Spectrogram.AnalyzingAudio");
     [ObservableProperty] private bool _hasError;
     [ObservableProperty] private string _errorText = string.Empty;
+
+    // "Is this really lossless?": computed after the plot is shown, never before it.
+    [ObservableProperty] private bool _hasVerdict;
+    [ObservableProperty] private bool _isCheckingVerdict;
+    [ObservableProperty] private string _verdictText = string.Empty;
+    [ObservableProperty] private string _verdictDetail = string.Empty;
+    [ObservableProperty] private bool _isVerdictGood;
+    [ObservableProperty] private bool _isVerdictWarn;
+    [ObservableProperty] private bool _hasCutoffMarker;
+    [ObservableProperty] private double _cutoffMarkerY;
+    [ObservableProperty] private string _cutoffMarkerLabel = string.Empty;
+
+    /// <summary>The detector's numbers behind the verdict (null until it lands).</summary>
+    public SourceQualityResult? Verdict { get; private set; }
+
+    public string VerdictTip => Loc.T("Spectrogram.Verdict.Tip");
 
     /// <summary>No duration to measure against (some streams, broken headers): the decoder
     /// never reports a fraction (SpectrogramRenderer only reports when it knows the expected
@@ -81,13 +104,28 @@ public sealed partial class SpectrogramViewModel : ObservableObject, IDisposable
     public SpectrogramViewModel(Track track, IAudioConverterService converter)
         : this(track, converter, null) { }
 
-    internal SpectrogramViewModel(Track track, IAudioConverterService converter, Analyzer? analyze)
+    internal SpectrogramViewModel(Track track, IAudioConverterService converter, Analyzer? analyze, BitProbe? bitProbe = null)
     {
         _track = track;
         _converter = converter;
         _analyze = analyze ?? DefaultAnalyzer;
+        _bitProbe = bitProbe ?? DefaultBitProbe;
         TechChips = BuildChips(track);
     }
+
+    /// <summary>The device the sound comes out of ("Speakers (Realtek Audio)", a USB DAC), as
+    /// the last chip of the header; empty (no chip) while it is not known. Discord 12-10: the
+    /// stream facts were here, the output device was not.</summary>
+    [ObservableProperty] private string _outputDeviceName = string.Empty;
+
+    /// <summary>Asks <paramref name="source"/> (the audio player, a slow system query) for the
+    /// output device's name off the UI thread and shows it.</summary>
+    public Task LoadOutputDeviceNameAsync(Func<string?> source) => Task.Run(() =>
+    {
+        string? name = null;
+        try { name = source(); } catch { /* no chip */ }
+        Avalonia.Threading.Dispatcher.UIThread.Post(() => OutputDeviceName = name?.Trim() ?? string.Empty);
+    });
 
     internal static IReadOnlyList<string> BuildChips(Track track)
     {
@@ -102,8 +140,9 @@ public sealed partial class SpectrogramViewModel : ObservableObject, IDisposable
                 chips.Add((track.SampleRate / 1000.0).ToString("0.#", CultureInfo.CurrentCulture) + " kHz");
             if (track.BitsPerSample > 0) chips.Add($"{track.BitsPerSample}-bit");
         }
-        if (track.Bitrate > 0) chips.Add($"{track.Bitrate} kbps");
-        if (track.Duration > TimeSpan.Zero) chips.Add(FormatTime(track.Duration));
+        // Owner 12-09: no length chip, and no bitrate on a lossless file (a FLAC's average bitrate
+        // says nothing about its quality). A lossy file keeps it: there it is the quality.
+        if (track.Bitrate > 0 && !track.IsLossless) chips.Add($"{track.Bitrate} kbps");
         return chips;
     }
 
@@ -179,6 +218,9 @@ public sealed partial class SpectrogramViewModel : ObservableObject, IDisposable
             Image = composed;
             IsBusy = false;
             IsReady = true;
+
+            // The verdict only starts once the plot is up, and runs off the UI thread.
+            await RunVerdictAsync(ffmpeg, data, ct);
         }
         catch (OperationCanceledException)
         {
@@ -191,12 +233,101 @@ public sealed partial class SpectrogramViewModel : ObservableObject, IDisposable
         }
     }
 
+    private async Task RunVerdictAsync(string ffmpeg, SpectrogramData data, CancellationToken ct)
+    {
+        VerdictText = Loc.T("Spectrogram.Verdict.Checking");
+        VerdictDetail = string.Empty;
+        IsCheckingVerdict = true;
+        // Owner 12-12: no "Checking..." pill. It flashed up for a moment and went again when the
+        // answer was "Can't tell" (no pill for that); the pill now shows only with an answer.
+        HasVerdict = false;
+
+        var info = new SourceQualityInput(_track.IsLossless, ShortFormat(_track.Codec, _track.FilePath),
+            _track.BitsPerSample, _track.Bitrate);
+        var detect = Task.Run(() => SourceQualityDetector.Analyze(data, info), ct);
+        // Only files that claim more than 16 bits get the second (cheap) ffmpeg pass.
+        var probe = _track.BitsPerSample > 16 && !_track.IsDsd
+            ? Task.Run(() => _bitProbe(ffmpeg, _track, ct), ct)
+            : Task.FromResult<bool?>(null);
+
+        SourceQualityResult result;
+        try { result = await detect; }
+        catch (OperationCanceledException) { return; }
+        catch
+        {
+            HasVerdict = false;
+            IsCheckingVerdict = false;
+            return;
+        }
+        bool? padded = null;
+        try { padded = await probe; }
+        catch (OperationCanceledException) { return; }
+        catch { /* ffmpeg missing or failed: that part is left out */ }
+        if (ct.IsCancellationRequested || _disposed) return;
+
+        Verdict = result;
+        var (text, detail, tone) = DescribeVerdict(result, padded);
+        VerdictText = text;
+        VerdictDetail = detail;
+        IsVerdictGood = tone > 0;
+        IsVerdictWarn = tone < 0;
+        IsCheckingVerdict = false;
+        // Owner 12-12: "Can't tell" says nothing, so no pill for it (a 24-bit file found padded
+        // from 16 bits still shows, as a warning).
+        HasVerdict = !(result.Verdict == SourceQualityVerdict.CantTell && tone == 0);
+
+        // The dashed marker: only for a real shelf well below Nyquist.
+        if (result.CutoffWellBelowNyquist && result.DropDbPerKhz >= SourceQualityDetector.SteepDbPerKhz
+            && result.CutoffHz is { } hz)
+        {
+            CutoffMarkerY = TopPad + PlotHeight - hz / result.NyquistHz * PlotHeight;
+            CutoffMarkerLabel = Loc.T("Spectrogram.Verdict.Cutoff", Khz(hz));
+            HasCutoffMarker = true;
+        }
+    }
+
+    private static string Khz(double hz) => (hz / 1000).ToString("0.0", CultureInfo.CurrentCulture);
+
+    /// <summary>The verdict as its short text, the detail behind it, and a tone
+    /// (1 = good, 0 = neutral, -1 = "Probably ...").</summary>
+    internal static (string Text, string Detail, int Tone) DescribeVerdict(SourceQualityResult r, bool? padded16)
+    {
+        string cutoff = r.CutoffHz is { } c ? Loc.T("Spectrogram.Verdict.Cutoff", Khz(c)) : string.Empty;
+        string upTo = r.CutoffHz is { } u ? Loc.T("Spectrogram.Verdict.ContentUpTo", Khz(u)) : string.Empty;
+        var (text, detail, tone) = r.Verdict switch
+        {
+            SourceQualityVerdict.LooksGenuine => (Loc.T("Spectrogram.Verdict.LooksGenuine"), upTo, 1),
+            SourceQualityVerdict.MatchesBitrate => (Loc.T("Spectrogram.Verdict.MatchesBitrate"), upTo, 1),
+            SourceQualityVerdict.ProbablyLossySource => (Loc.T("Spectrogram.Verdict.ProbablyLossy"), r.CutoffClass switch
+            {
+                LossyCutoffClass.Mp3Low => Loc.T("Spectrogram.Verdict.CutoffMp3Low", Khz(r.CutoffHz!.Value)),
+                LossyCutoffClass.Mp3Mid => Loc.T("Spectrogram.Verdict.CutoffMp3Mid", Khz(r.CutoffHz!.Value)),
+                LossyCutoffClass.Mp3High => Loc.T("Spectrogram.Verdict.CutoffMp3High", Khz(r.CutoffHz!.Value)),
+                _ => cutoff,
+            }, -1),
+            SourceQualityVerdict.ProbablyUpsampled => (Loc.T("Spectrogram.Verdict.ProbablyUpsampled"), cutoff, -1),
+            SourceQualityVerdict.ProbablyReencoded => (Loc.T("Spectrogram.Verdict.ProbablyReencoded"), cutoff, -1),
+            _ => (Loc.T("Spectrogram.Verdict.CantTell"),
+                r.CutoffHz is null ? Loc.T("Spectrogram.Verdict.TooQuiet") : string.Empty, 0),
+        };
+        if (padded16 == true)
+        {
+            var fake = Loc.T("Spectrogram.Verdict.Padded24");
+            detail = detail.Length == 0 ? fake : detail + " · " + fake;
+            tone = -1;
+        }
+        return (text, detail, tone);
+    }
+
     private void Fail(string message)
     {
         ErrorText = message;
         HasError = true;
         IsBusy = false;
     }
+
+    /// <summary>Left and right edge of the plot area inside the composed image.</summary>
+    public static (double Left, double Right) PlotSpan => (LeftAxis, LeftAxis + PlotWidth);
 
     /// <summary>Total size of the composed image; the view sizes the plot frame from it.</summary>
     public static Size ComposedSize => new(LeftAxis + PlotWidth + RightScale, TopPad + PlotHeight + BottomAxis);

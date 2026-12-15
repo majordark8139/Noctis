@@ -185,6 +185,13 @@ public interface ILibraryService
     Task SaveAsync();
 
     /// <summary>
+    /// GitHub #283: persists lyrics just assigned to <paramref name="tracks"/> (and nothing else changed).
+    /// Lyrics live in their own store, not in library.json, so this does not rewrite the whole library
+    /// file as <see cref="SaveAsync"/> does (a background lyrics lookup did that after every 200 songs).
+    /// </summary>
+    Task SaveLyricsAsync(IReadOnlyCollection<Track> tracks) => SaveAsync();
+
+    /// <summary>
     /// Persists a pure user-state change (rating, favorite, play count, snooze,
     /// saved position) for the given tracks as small journal rows in library.db
     /// instead of re-serializing the entire library.json. The journal overlays the
@@ -224,6 +231,18 @@ public interface ILibraryService
     /// <summary>Sets/clears the snooze expiry on the given tracks and saves the library.</summary>
     Task SetTracksSnoozedAsync(IReadOnlyList<Track> tracks, DateTime? until);
 
+    /// <summary>
+    /// User state from another device (sync) as one change: <paramref name="apply"/> sets every
+    /// field, then one save (so one sync-ledger record, of the whole new state) and the file tags
+    /// when the rating or "not liked" changed. A save per field let the ledger's background record
+    /// catch the track half applied and stamp the old rating as a newer change of this computer.
+    /// </summary>
+    Task ApplyTrackUserStateAsync(Track track, Action<Track> apply)
+    {
+        apply(track);
+        return SaveTrackUserStateAsync(new[] { track });
+    }
+
     /// <summary>Rebuilds indexes and raises LibraryUpdated after a track's metadata has been edited.</summary>
     void NotifyMetadataChanged();
 
@@ -248,6 +267,17 @@ public interface ILibraryService
     Task<AlbumGroupResult> MoveToAlbumAsync(IReadOnlyList<Track> tracks, string album, string albumArtist,
         CancellationToken ct = default) => Task.FromResult(new AlbumGroupResult(Guid.Empty, 0, Array.Empty<string>()));
 
+    /// <summary>
+    /// Undo Grouping (Discord 11-27): puts the songs of <paramref name="tracks"/> that a
+    /// <see cref="GroupIntoAlbumAsync"/> or <see cref="MoveToAlbumAsync"/> changed back on what
+    /// they had before (<see cref="AlbumUndo"/>), in the library and in the files. Songs edited
+    /// since, or grouped by older builds, are left alone. Failures, cover carry, rebuild, save and
+    /// LibraryUpdated as <see cref="GroupIntoAlbumAsync"/>; the result's Grouped is how many songs
+    /// went back.
+    /// </summary>
+    Task<AlbumGroupResult> UndoAlbumGroupingAsync(IReadOnlyList<Track> tracks, CancellationToken ct = default)
+        => Task.FromResult(new AlbumGroupResult(Guid.Empty, 0, Array.Empty<string>()));
+
     /// <summary>GitHub #193: whether the automatic album grouping (#178) is on.</summary>
     bool AlbumGroupingEnabled => true;
 
@@ -264,6 +294,21 @@ public interface ILibraryService
     /// <summary>Replaces every link at once (the phone takes the computer's links at each sync):
     /// saved, rebuilt, LibraryUpdated; nothing happens when they are the same.</summary>
     Task SetAlbumLinksAsync(IReadOnlyList<AlbumLink> links) => Task.CompletedTask;
+
+    /// <summary>Single songs an album lists from another release (<see cref="AlbumSongLink"/>).</summary>
+    IReadOnlyList<AlbumSongLink> AlbumSongLinks => Array.Empty<AlbumSongLink>();
+
+    /// <summary>Makes each link's album list its song too, at the link's place when it names one
+    /// (a newer link for the same album and song replaces the older): saved, rebuilt,
+    /// LibraryUpdated once. No file changes.</summary>
+    Task LinkAlbumSongsAsync(IReadOnlyList<AlbumSongLink> links) => Task.CompletedTask;
+
+    /// <summary>Undoes one song link of <see cref="LinkAlbumSongsAsync"/>.</summary>
+    Task UnlinkAlbumSongAsync(Guid albumId, Guid trackId) => Task.CompletedTask;
+
+    /// <summary>Replaces every song link at once (the phone takes the computer's at each sync):
+    /// saved, rebuilt, LibraryUpdated; nothing happens when they are the same.</summary>
+    Task SetAlbumSongLinksAsync(IReadOnlyList<AlbumSongLink> links) => Task.CompletedTask;
 
     /// <summary>
     /// GitHub #193: switches the automatic album grouping (#178) on or off and rebuilds right

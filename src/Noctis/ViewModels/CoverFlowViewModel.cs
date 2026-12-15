@@ -375,17 +375,33 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
         RefreshCarousel();
     }
 
+    private bool _refreshQueued;
+
+    private void ScheduleRefreshCarousel()
+    {
+        if (_refreshQueued) return;
+        _refreshQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _refreshQueued = false;
+            if (!_isActive) return;
+            RefreshCarousel();
+        });
+    }
+
     private void OnTrackStarted(object? sender, Track track)
     {
-        Dispatcher.UIThread.Post(RefreshCarousel);
+        if (!_isActive) return;
+        ScheduleRefreshCarousel();
     }
 
     private void OnPlayerPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (!_isActive) return;
         if (e.PropertyName is nameof(PlayerViewModel.CurrentTrack) or nameof(PlayerViewModel.State)
             or nameof(PlayerViewModel.RepeatMode))
         {
-            Dispatcher.UIThread.Post(RefreshCarousel);
+            ScheduleRefreshCarousel();
         }
     }
 
@@ -418,7 +434,7 @@ public partial class CoverFlowViewModel : ViewModelBase, IDisposable
     private void OnQueueChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (!_isActive) return;
-        Dispatcher.UIThread.Post(RefreshCarousel);
+        ScheduleRefreshCarousel();
     }
 
     private void RefreshCarousel()

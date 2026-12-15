@@ -37,6 +37,15 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// takes every song Android's media index knows (MediaStore), besides the folders.</summary>
     public bool PhoneAllMusic { get; set; }
 
+    /// <summary>Phone, Settings › Library › Scan Library: how often a start rescans while
+    /// <see cref="ScanOnStartup"/> is on, "" (every start, the default), "Daily" or "Weekly"
+    /// (Mobile ScanSchedules). ScanOnStartup off is Manual Only.</summary>
+    public string PhoneScanSchedule { get; set; } = "";
+
+    /// <summary>Phone: when the last library scan finished (UTC), started or asked for; Daily and
+    /// Weekly count from it, Settings › Rescan Library shows it.</summary>
+    public DateTime? PhoneLastScanUtc { get; set; }
+
     /// <summary>GitHub #71: whether files/folders dropped onto Noctis are moved into the
     /// managed "Noctis Imports" folder and added to the library (true, the original
     /// behaviour) or played/queued from where they are without touching the library.
@@ -91,9 +100,13 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>Directory names to ignore while scanning (case-insensitive).</summary>
     public List<string> IgnoredFolderNames { get; set; } = new() { ".git", "node_modules", "$recycle.bin", "system volume information" };
 
-    /// <summary>Current theme: "Gray", "Dark", "Light", "Midnight", "Ink", "Smoke", "Custom:&lt;id&gt;"
-    /// or "Pack:&lt;key&gt;". Older "MidnightBlack" and "System" values are migrated at load.</summary>
+    /// <summary>Current theme: "Gray", "Dark", "Light", "Midnight", "Ink", "Smoke", "System",
+    /// "Custom:&lt;id&gt;" or "Pack:&lt;key&gt;". An older "MidnightBlack" value is migrated at load.
+    /// "System" follows the OS: <see cref="SystemDarkTheme"/> in dark mode, Light in light mode.</summary>
     public string Theme { get; set; } = "Gray";
+
+    /// <summary>Built-in dark theme used while <see cref="Theme"/> is "System" and the OS is dark.</summary>
+    public string SystemDarkTheme { get; set; } = "Gray";
 
     /// <summary>UI language: a culture name shipped in Localization/ ("es") or "" to follow the OS.</summary>
     public string Language { get; set; } = "";
@@ -124,9 +137,12 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>Plugin id → setting key → value (invariant text) for settings declared in plugin.json.</summary>
     public Dictionary<string, Dictionary<string, string>> PluginSettingValues { get; set; } = new();
 
-    /// <summary>Plugin id → "version|sha256" of an installed copy whose zip matched its official
-    /// listing (plugins/index.json, author Noctis) at install time. Only these show the verified
-    /// mark in Settings → Plugins; written by the plugin host on install, dropped on remove.</summary>
+    /// <summary>Plugin id → "version|zip sha256|payload hash" of an installed copy whose zip matched
+    /// its official listing (plugins/index.json, author Noctis) at install time; the payload hash is
+    /// of the files installed (PluginPayloadHash), checked at every load. A fourth part "pinned"
+    /// marks a payload hash taken at first load from a record written by 1.7.3 or older, until the
+    /// listed zip confirms it. Only these show the verified mark in Settings → Plugins; written by
+    /// the plugin host on install, dropped on remove.</summary>
     public Dictionary<string, string> VerifiedOfficialPlugins { get; set; } = new();
 
     /// <summary>
@@ -148,6 +164,13 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
 
     /// <summary>Active accent colour as #RRGGBB hex (mirrors the preset; honoured when preset is "Custom").</summary>
     public string AccentColorHex { get; set; } = "#E74856";
+
+    /// <summary>The accent (#RRGGBB) in effect before a custom theme put its own in: deleting that
+    /// theme while it is active puts this one back (it went to Crimson). Null when unknown.</summary>
+    public string? AccentBeforeCustomThemeHex { get; set; }
+
+    /// <summary>The preset name that went with <see cref="AccentBeforeCustomThemeHex"/>.</summary>
+    public string? AccentBeforeCustomThemeName { get; set; }
 
     /// <summary>Accent recolours from the playing track's cover; the chosen accent returns when nothing plays.</summary>
     public bool AccentFollowsArtwork { get; set; }
@@ -275,6 +298,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// computer only on an unmetered network (Wi-Fi), never over mobile data. On by default.</summary>
     public bool MobileDownloadWifiOnly { get; set; } = true;
 
+    /// <summary>Phone, Account › Only Songs on This Phone (Discord #mobile-beta 12-08, 12-10): the
+    /// computer's songs the phone has not downloaded stay off the phone's library, while playlists,
+    /// favorites and plays still sync for the songs it has. Off by default.</summary>
+    public bool MobilePhoneSongsOnly { get; set; }
+
     /// <summary>Phone, Settings › Appearance › Smooth Motion: the app asks the screen for its fastest
     /// refresh rate (up to 120 Hz on phones that have it); off, it asks for 60 Hz, which uses less
     /// battery. On by default.</summary>
@@ -375,6 +403,21 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     public double? MiniPlayerHeight { get; set; }
     public double? MiniPlayerX { get; set; }
     public double? MiniPlayerY { get; set; }
+
+    /// <summary>The mini player's Full Artwork mode ("…" menu): the whole cover at any window
+    /// size. Per computer, like the placement. While it is on, MiniPlayerWidth / Height keep the
+    /// size it was entered from (what turning it off goes back to, after a restart too) and its
+    /// own size is kept below.</summary>
+    public bool MiniPlayerFullArtwork { get; set; } = false;
+    public double? MiniPlayerFullArtworkWidth { get; set; }
+    public double? MiniPlayerFullArtworkHeight { get; set; }
+
+    /// <summary>The mini player's lyrics below the controls ("…" menu ▸ Lyrics below, GitHub #272): a
+    /// tall panel the user sizes freely. Per computer, like Full Artwork: while it is on,
+    /// MiniPlayerWidth / Height keep the size it was entered from and its own size is kept below.</summary>
+    public bool MiniPlayerLyricsBelow { get; set; } = false;
+    public double? MiniPlayerLyricsBelowWidth { get; set; }
+    public double? MiniPlayerLyricsBelowHeight { get; set; }
 
     // ── Playback settings ──
 
@@ -514,6 +557,19 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// every album opened.</summary>
     public bool AnimatedArtworkAutoFetch { get; set; }
 
+    /// <summary>Settings › Artwork › Artist videos: play an artist's Apple Music motion video
+    /// behind their page's header when one exists (only while <see cref="EnableAnimatedCovers"/>
+    /// is on), kept in the same size-capped cache as the album loops. Off by default: it asks
+    /// Apple about every artist page opened.</summary>
+    public bool ArtistVideos { get; set; }
+
+    /// <summary>Settings › Artwork › Artist Video Quality: the stream artist videos are saved and
+    /// shown at, one of <see cref="ArtistVideoQualities.All"/>. Per computer (its processor and
+    /// memory pay for it, PersistenceService.ComputerOnlySettings): a computer without its own
+    /// value starts at <see cref="ArtistVideoQualities.Standard"/>, what the app did before. Each
+    /// quality has its own cache file, so two computers sharing a data folder keep theirs.</summary>
+    public string ArtistVideoQuality { get; set; } = ArtistVideoQualities.Default;
+
     /// <summary>The cap of that cache in MB; one of <see cref="AnimatedArtworkCacheSizeChoices"/>.</summary>
     public int AnimatedArtworkCacheMb { get; set; } = 1024;
 
@@ -569,6 +625,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// initializes successfully (so the app can never start completely invisible).</summary>
     public bool StartMinimizedToTray { get; set; }
 
+    /// <summary>GitHub #289: the main window opens in full screen (the state F11 gives) on the
+    /// screen it was last on. The saved size, position and maximized state stay what leaving
+    /// full screen returns to.</summary>
+    public bool OpenInFullScreen { get; set; }
+
     /// <summary>Restore the last-played track (paused, where you left off) into the
     /// playbar when Noctis reopens.</summary>
     public bool RestoreLastTrackOnStartup { get; set; } = true;
@@ -592,6 +653,13 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
 
     /// <summary>Port the Noctis server listens on.</summary>
     public int NoctisServerPort { get; set; } = 4747;
+
+    /// <summary>
+    /// The computer's public address ("https://music.example.com"; 12-12), empty for none: an
+    /// https reverse proxy the owner runs in front of Noctis. The pairing QR code carries it,
+    /// so a phone away from home can reach the library (Services.Server.PublicServerAddress).
+    /// </summary>
+    public string NoctisServerPublicUrl { get; set; } = string.Empty;
 
     // ── Account & Sync ──
 
@@ -647,6 +715,10 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
         return best;
     }
 
+    /// <summary>The phone's Sleep Timer › Custom: the last length set with its − and + (Discord
+    /// #mobile-beta, 12-07: 15 minutes was the shortest choice). 1 to 240 minutes.</summary>
+    public int MobileSleepTimerCustomMinutes { get; set; } = 20;
+
     // ── YouTube downloads ──
 
     /// <summary>Legacy (unused since 10-29): where "Add from YouTube" saved downloads before it became
@@ -676,7 +748,7 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>Also embed the plain lyrics in the audio file's tags when saving.</summary>
     public bool LyricsStudioEmbedTags { get; set; }
 
-    /// <summary>Songs with no lyrics at all: look the plain text up online (LRCLIB) before falling back to transcription.</summary>
+    /// <summary>Songs with no lyrics at all: look the plain text up online (LRCLIB, then Genius while it is on) before falling back to transcription.</summary>
     public bool LyricsStudioOnlineLyrics { get; set; } = true;
 
     /// <summary>Also save the timings as a .ttml sidecar, for players that read TTML but not ELRC (Discord: Light Cone).</summary>
@@ -818,6 +890,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// the pre-feature layout.</summary>
     public bool ArtistSimilarExpanded { get; set; } = true;
 
+    /// <summary>The artist page Overview shows every album, EP, single, live album and
+    /// compilation instead of one row of each (Discord 12-08, jfoifs: a large collection
+    /// gets "lost" behind See All). One setting for every artist; off by default.</summary>
+    public bool ArtistOverviewShowAllReleases { get; set; }
+
     /// <summary>Album page "Other Versions" / "More By {Artist}" fold state, one setting each
     /// for every album (10-05); default expanded, the pre-feature layout.</summary>
     public bool AlbumOtherVersionsExpanded { get; set; } = true;
@@ -826,6 +903,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>Folders track-pane sort (GitHub #89): "default" (folder order),
     /// "modified-newest" or "modified-oldest" (file last-modified time).</summary>
     public string FoldersSortMode { get; set; } = "default";
+
+    /// <summary>GitHub #285: the order of the playlists on the Playlists page, in the Add to
+    /// Playlist dialog and in the sidebar (PlaylistOrder): "default" (the user's own order),
+    /// "name", "created", "modified" or "tracks". Unknown values load as "default".</summary>
+    public string PlaylistsSortMode { get; set; } = "default";
 
     /// <summary>Albums sort direction. Only meaningful outside "default"; each mode
     /// starts in its natural direction (see LibraryAlbumsViewModel.IsDescendingByDefault).</summary>
@@ -941,10 +1023,21 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// Off by default.</summary>
     public bool MiniPlayerFrostedBackground { get; set; } = false;
 
+    /// <summary>Settings toggle (Mini Player, Discord 12-08): in Full Artwork and the lyrics forms
+    /// the title, buttons and seek bar grow and shrink with the window (between 0.8x and 1.6x of
+    /// their size at the mode's default window) instead of staying one size. Off by default: the
+    /// mini player looks as it always did.</summary>
+    public bool MiniPlayerScaleControls { get; set; } = false;
+
     /// <summary>The mini player's pin (Windows only): it survives Show desktop / Minimize all
     /// and re-asserts always-on-top when another window (e.g. a borderless game) takes the
     /// foreground. Written by the mini player itself, like its placement. Off by default.</summary>
     public bool MiniPlayerPinned { get; set; } = false;
+
+    /// <summary>Where the mini player sits among other windows (GitHub #272): OnTop (default,
+    /// what the pin builds on), Normal, or Desktop (behind every app window). Stored by name;
+    /// written by the mini player itself, like the pin.</summary>
+    public string MiniPlayerLayer { get; set; } = MiniPlayerLayerSettings.DefaultSetting;
 
     /// <summary>User-chosen width of the floating playback bar island, set by dragging its
     /// edges (double-click a grip resets). 536 is the full layout (626 with the old long
@@ -1059,6 +1152,16 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// default), or a folder that's gone, sends it to the Recycle Bin / Trash instead.</summary>
     public string PlaybackBarTrashFolder { get; set; } = string.Empty;
 
+    /// <summary>GitHub #302: where new lyrics files are saved: Beside (default), Subfolder or
+    /// CentralMirrored (see <see cref="Noctis.Services.LyricsLocationMode"/>).</summary>
+    public string LyricsLocationMode { get; set; } = "Beside";
+
+    /// <summary>Folder name inside each song's folder in Subfolder mode.</summary>
+    public string LyricsSubfolderName { get; set; } = "lyrics";
+
+    /// <summary>The central folder in the CentralMirrored mode.</summary>
+    public string LyricsFolder { get; set; } = string.Empty;
+
     /// <summary>GitHub #186: a Quick Add to Playlist button in the island's right cluster (off by default).</summary>
     public bool PlaybackBarShowQuickPlaylist { get; set; }
 
@@ -1095,6 +1198,10 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// all the time instead of popping one up (the button then mutes on click). Off by default.</summary>
     public bool PlaybackBarInlineVolume { get; set; }
 
+    /// <summary>Spreads the island's three control groups across its full width instead of
+    /// keeping them bunched in the middle. Off by default.</summary>
+    public bool PlaybackBarSpreadControls { get; set; }
+
     /// <summary>GitHub #93: the island and mini player seek bars draw the track's waveform
     /// (decoded in the background with ffmpeg, cached under cache/waveforms). Off by
     /// default — when off nothing is decoded and the plain seek line stays.</summary>
@@ -1120,6 +1227,10 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// stay readable without hovering. Overrides <see cref="SidebarHoverExpand"/> while on.
     /// Off by default to preserve the compact icon rail.</summary>
     public bool SidebarAlwaysExpanded { get; set; } = false;
+
+    /// <summary>Width of the expanded sidebar in DIPs (Discord 11-27): its right edge drags.
+    /// See <see cref="SidebarWidthMetrics"/> for the range.</summary>
+    public double SidebarExpandedWidth { get; set; } = SidebarWidthMetrics.Default;
 
     /// <summary>GitHub #233: the sidebar is hidden entirely (the page takes the full width) and
     /// slides in over the page while the pointer is at the left window edge or on it. Off by
@@ -1183,6 +1294,10 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>Albums that also list another album's songs (Link Tracks From, a deluxe edition
     /// borrowing the original's tracks). Read by LibraryService when it builds albums.</summary>
     public List<AlbumLink> AlbumLinks { get; set; } = new();
+
+    /// <summary>Single songs an album lists from another release (<see cref="AlbumSongLink"/>).
+    /// Read by LibraryService when it builds albums.</summary>
+    public List<AlbumSongLink> AlbumSongLinks { get; set; } = new();
 
     /// <summary>GitHub #193: the one-time re-read of songs a 1.6.8 grouping re-keyed without
     /// keeping their own album artist (LibraryService.ResolveUngroupedAlbumsAsync) has run.</summary>
@@ -1303,9 +1418,23 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// image's hover text). Off drops that line for a leaner card (Discord ask, 2026-09-03).</summary>
     public bool DiscordShowAlbum { get; set; } = true;
 
+    /// <summary>GitHub #294: a paused song keeps its Discord card, marked paused with the
+    /// position as text. Off by default: a pause then clears the card, as before.</summary>
+    public bool DiscordShowWhenPaused { get; set; }
+
+    /// <summary>Owner 12-13: an album's animated cover shows moving on the Discord card (a small
+    /// GIF made from the loop, see DiscordMotionCovers). Off by default: the GIF is some hundred
+    /// KB to a few MB up the user's line where a still cover is under 100 KB.</summary>
+    public bool DiscordAnimatedArtwork { get; set; }
+
     /// <summary>What Discord's status line reads after "Listening to": "Artist", "Title" or
     /// "AppName" (see <see cref="Models.DiscordStatusDisplay"/>). Discord ask, 2026-10-14.</summary>
     public string DiscordStatusDisplay { get; set; } = nameof(Models.DiscordStatusDisplay.Artist);
+
+    /// <summary>Discord ask 12-13 (Riri): the top of the card reads "Listening to [artist]" (or the
+    /// song title, whichever <see cref="DiscordStatusDisplay"/> picks) instead of "Listening to
+    /// Noctis": the activity goes out under that name. Off by default.</summary>
+    public bool DiscordSongInfoAsCardTitle { get; set; }
 
     /// <summary>Loon server URL for Discord cover art (e.g. "wss://loon.example.com").</summary>
     public string LoonServerUrl { get; set; } = "https://noctis-loon.duckdns.org";
@@ -1372,6 +1501,25 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// Helpers.ScrobbleExclusionKeys. Plays still count in Noctis itself.</summary>
     public List<string>? ScrobbleExcludedKeys { get; set; }
 
+    /// <summary>GitHub #291, "Scrobble after": how much of a song (percent) has to be heard before
+    /// it is sent to Last.fm and ListenBrainz. 50 is Last.fm's own rule (half the song or 4
+    /// minutes), which is also the least it can be; above it the song has to reach that share
+    /// (Helpers.ScrobblePlayClock.ShouldScrobble). One of <see cref="ScrobbleThresholdChoices"/>.
+    /// The phone has its own value (its settings are its own).</summary>
+    public int ScrobbleThresholdPercent { get; set; } = 50;
+
+    /// <summary>The picker's choices for <see cref="ScrobbleThresholdPercent"/>.</summary>
+    public static IReadOnlyList<int> ScrobbleThresholdChoices { get; } = new[] { 50, 75, 90 };
+
+    /// <summary>The nearest of <see cref="ScrobbleThresholdChoices"/>: a hand-edited value snaps.</summary>
+    public static int SnapScrobbleThreshold(int percent) =>
+        ScrobbleThresholdChoices.MinBy(c => Math.Abs((long)c - percent));
+
+    /// <summary>GitHub #291: tell Last.fm and ListenBrainz what is playing now, from this
+    /// computer's own playback. Off: only finished plays are sent. (The phone's own switch is
+    /// <see cref="MobileScrobbleNowPlaying"/>.)</summary>
+    public bool ScrobbleNowPlaying { get; set; } = true;
+
     /// <summary>ListenBrainz user token (single-string credential pasted by the user from listenbrainz.org/profile/).</summary>
     public string ListenBrainzToken { get; set; } = "";
 
@@ -1387,6 +1535,10 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// when parsing rules are improved (for example explicit tag detection).
     /// </summary>
     public int MetadataSchemaVersion { get; set; }
+
+    /// <summary>The one-time play count repair that ran on this library (<see cref="Services.PlayCountRepair"/>);
+    /// 0 in older files: it runs once.</summary>
+    public int PlayCountRepairVersion { get; set; }
 
     // ── Cache / Offline ──
 
@@ -1473,8 +1625,24 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// clip beats its album's, which beats <see cref="LyricsBackgroundMediaPath"/>.</summary>
     public Dictionary<string, string>? LyricsBackgroundMediaOverrides { get; set; }
 
+    /// <summary>Per-song choice for the song's own clip (Discord 11-29): "track:{id}" → "sync"
+    /// (plays in step with the song, as its music video) or "loop". A song with no entry is
+    /// decided by the clip's length (Helpers.LyricsVideoSync). Album and default clips loop.</summary>
+    public Dictionary<string, string>? LyricsBackgroundSyncModes { get; set; }
+
+    /// <summary>The ⋯ menu's Video offset for a song's LOCAL music video (12-13): "track:{id}" →
+    /// the clip (beside the song, or the song's own lyrics background clip in step) and how far
+    /// it runs ahead of the song. A YouTube video keeps its offset on its music video choice
+    /// instead. Kept for that clip only; missing (older files): 0.</summary>
+    public Dictionary<string, LocalMusicVideoOffset>? LocalMusicVideoOffsets { get; set; }
+
     /// <summary>Freeze the lyrics background video while playback is paused (off = keep looping).</summary>
     public bool LyricsBackgroundPausesWithPlayback { get; set; }
+
+    /// <summary>Read a local video that follows the song into memory (Discord 12-08: on a slow
+    /// hard drive every open and seek waited for the disk). Off by default: it costs up to
+    /// 256 MB while such a video plays.</summary>
+    public bool LyricsBackgroundPreloadsVideo { get; set; }
 
     /// <summary>Share Lyrics › Lyrics Page: the user's own background image/clip (empty = none).</summary>
     public string ShareLyricsPageBackgroundPath { get; set; } = "";
@@ -1482,7 +1650,8 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>Share Lyrics › Lyrics Page: readability tint strength, 0–100.</summary>
     public int ShareLyricsPageBackgroundStrength { get; set; } = 70;
 
-    /// <summary>Share Lyrics: draw the Noctis wordmark on the card and its video (off = no watermark).</summary>
+    /// <summary>No longer read (the Share Lyrics watermark option was removed 12-13; cards carry
+    /// no wordmark). Kept so older settings files load and save unchanged.</summary>
     public bool ShareLyricsShowWordmark { get; set; } = true;
 
     /// <summary>Share Lyrics: the dialog opens following playback (off = the user turned Follow
@@ -1503,6 +1672,39 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// with the song) instead of replacing the cover. Off by default.</summary>
     public bool MusicVideoAsBackground { get; set; }
 
+    /// <summary>Discord #feedback 11-25: a song without a music video of its own gets one found
+    /// on YouTube (yt-dlp search), streamed muted behind the lyrics. Off by default: it sends
+    /// the song's artist and title to YouTube.</summary>
+    public bool MusicVideoAutoFind { get; set; }
+
+    /// <summary>11-25: yt-dlp reads the YouTube sign-in (cookies) of <see cref="MusicVideoCookiesBrowser"/>
+    /// for the music video lookups, past YouTube's "confirm you're not a bot". Off by default.</summary>
+    public bool MusicVideoUseBrowserCookies { get; set; }
+
+    /// <summary>yt-dlp's <c>--cookies-from-browser</c> name ("firefox", "chrome", "edge"…).</summary>
+    public string MusicVideoCookiesBrowser { get; set; } = "firefox";
+
+    /// <summary>12-01 (Halil uses Helium, a Chromium browser yt-dlp does not list): an optional
+    /// profile folder of <see cref="MusicVideoCookiesBrowser"/>, passed as yt-dlp's
+    /// <c>--cookies-from-browser BROWSER:PROFILE</c>. Empty: the browser's own profiles.</summary>
+    public string MusicVideoCookiesProfile { get; set; } = string.Empty;
+
+    /// <summary>Discord 12-01: the tallest YouTube stream a music video is asked for and the size
+    /// it is decoded at, one of <see cref="MusicVideoQualities.All"/>. Per computer (its processor
+    /// and memory pay for it, PersistenceService.ComputerOnlySettings).</summary>
+    public string MusicVideoQuality { get; set; } = MusicVideoQualities.Default;
+
+    /// <summary>Discord 12-01: the music video holds its frame while Noctis is not the active
+    /// window (another app has the focus). Off by default: many keep Noctis on a second screen
+    /// while they work elsewhere. Minimized, hidden to the tray or under the Settings sheet it
+    /// always holds (VideoBackdrop.IsOutOfView); covered by another app's window but not
+    /// minimized, it holds only with this on (Noctis is then not the active window).</summary>
+    public bool MusicVideoPauseInBackground { get; set; }
+
+    /// <summary>12-01 (Duckyvictus): only videos saved with "Save this video" play; no YouTube
+    /// lookups at all. Off by default.</summary>
+    public bool MusicVideoOnlySaved { get; set; }
+
     /// <summary>Opt-in fullscreen focus — dims everything but the active line and its
     /// closest neighbors while the lyrics page is fullscreen.</summary>
     public bool LyricsFullScreenFocusEnabled { get; set; }
@@ -1511,6 +1713,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// the progress line under the song stays, and keyboard shortcuts keep controlling
     /// playback. Windowed, the island shows as always. Off by default.</summary>
     public bool LyricsFullScreenHideIsland { get; set; }
+
+    /// <summary>Discord 12-08: in full screen, on the lyrics page and in Cover Flow, the mouse
+    /// pointer hides after about 3 s without movement and comes back on any move, like a video
+    /// player. On by default.</summary>
+    public bool FullScreenHideIdlePointer { get; set; } = true;
 
     /// <summary>Fresh-install value of <see cref="LyricsMinLineOpacity"/>; double-tapping the
     /// slider thumb in Settings snaps back to it.</summary>
@@ -1548,6 +1755,21 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// the Follow pill is pressed (11-23 feedback).</summary>
     public bool LyricsAutoReturnToLine { get; set; } = true;
 
+    /// <summary>Discord 12-08: the lyrics side panel stays docked at the right while the user
+    /// browses (the page makes room for it), and is open again at the next start when it was
+    /// open at exit (<see cref="LyricsPanelOpen"/>). Off by default: the panel floats over the
+    /// page and closes on the album, artist and genre pages, as it always did.</summary>
+    public bool LyricsPanelDocked { get; set; }
+
+    /// <summary>Whether the kept-open lyrics panel (<see cref="LyricsPanelDocked"/>) was open when
+    /// last seen: its X and the island's Lyrics Panel item close it, that item and turning the
+    /// setting on open it. Read only while the setting is on.</summary>
+    public bool LyricsPanelOpen { get; set; }
+
+    /// <summary>Discord 12-08: the lyrics side panel's width in DIPs; its left edge drags. See
+    /// <see cref="LyricsPanelMetrics"/> for the range.</summary>
+    public double LyricsPanelWidth { get; set; } = LyricsPanelMetrics.Default;
+
     /// <summary>Discord (f7uh): the lyrics page hides the lyrics and shows the centred player
     /// even when the song has lyrics (island ⋯ ▸ Lyrics Display ▸ Hide Lyrics). The lyrics
     /// stay loaded; only the page's lyrics column goes. Off by default.</summary>
@@ -1557,6 +1779,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// background video, colour) reaches the window's left edge under the sidebar rail, so
     /// the rail sits on the artwork instead of a dark column. Off by default.</summary>
     public bool LyricsBackgroundBehindSidebar { get; set; }
+
+    /// <summary>Discord 12-08: the lyrics side panel paints the theme's drawer colour behind its
+    /// lyrics: no artwork, colour, gradient, flowing motion or blur, so only the lyrics move.
+    /// Off by default (the panel matches the lyrics page's background).</summary>
+    public bool LyricsPanelPlainBackground { get; set; }
 
     /// <summary>Show a TTML file's translation under each lyric line (issue #78).</summary>
     public bool LyricsShowTranslations { get; set; } = true;
@@ -1591,6 +1818,14 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     public bool BulkLyricsUpgrade { get; set; }
     public bool BulkLyricsRecheck { get; set; }
     public bool BulkLyricsReviewFirst { get; set; }
+
+    /// <summary>GitHub #267: the Get Genres from Discogs dialog's options as last set. Source is
+    /// "Styles" (the default), "Genres" or "StylesAndGenres"; MaxGenres 0 = all; the master release
+    /// unless UseRelease; the found genres replace the album's unless AddToExisting.</summary>
+    public string DiscogsGenreSource { get; set; } = "Styles";
+    public int DiscogsMaxGenres { get; set; }
+    public bool DiscogsUseRelease { get; set; }
+    public bool DiscogsAddToExisting { get; set; }
 
     /// <summary>GitHub #219: every song without synced lyrics is looked up gradually in the background
     /// (and new songs as they arrive); misses are asked again after a month. Off by default.</summary>
@@ -1627,6 +1862,11 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// relayed, keyless, 60 requests a minute) is searched automatically, after the other sources.
     /// Off: a third-party relay whose loose match often credits the composer, so fewer answers validate.</summary>
     public bool LrcMuxEnabled { get; set; }
+
+    /// <summary>GitHub #265: whether Genius (genius.com, keyless) is searched automatically for plain
+    /// lyrics. Never synced, so it only fills songs no timed source has — often rarer artists —
+    /// and gives Lyrics Studio words to time. Two requests per lookup (search, song page).</summary>
+    public bool GeniusEnabled { get; set; } = true;
 
     /// <summary>Whether YouTube Music (line-synced) is searched automatically. Off on fresh
     /// installs: three round trips and ~1 MB of responses per lookup, on pinned client versions.</summary>
@@ -1729,6 +1969,7 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
         AudioBalance = Math.Clamp(AudioBalance, -100, 100);
         SleepTimerFadeSeconds = SnapSleepTimerFadeSeconds(SleepTimerFadeSeconds);
         PlayCountThresholdPercent = SnapPlayCountThreshold(PlayCountThresholdPercent);
+        ScrobbleThresholdPercent = SnapScrobbleThreshold(ScrobbleThresholdPercent);
         UiScalePercent = SnapUiScale(UiScalePercent);
         HomeRecentAlbumsCount = SnapHomeAlbumCount(HomeRecentAlbumsCount);
         HomeNewAlbumsCount = SnapHomeAlbumCount(HomeNewAlbumsCount);
@@ -1761,6 +2002,8 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
         if (PlaybackBarWidth == 626) PlaybackBarWidth = 536;
         PlaybackBarSkipSeconds = PlaybackBarSkipSeconds is 10 or 15 or 30 ? PlaybackBarSkipSeconds : 15;
         QueuePanelWidth = QueuePanelMetrics.Clamp(QueuePanelWidth);
+        SidebarExpandedWidth = SidebarWidthMetrics.Clamp(SidebarExpandedWidth);
+        LyricsPanelWidth = LyricsPanelMetrics.Clamp(LyricsPanelWidth);
     }
 
     /// <summary>
@@ -1819,10 +2062,25 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     /// so it shows once per newer version rather than on every start.</summary>
     public string NewerVersionNoticeShownFor { get; set; } = "";
 
+    /// <summary>The last version whose What's new (Settings › About) was opened. Empty until the
+    /// first load sets it: to this version on a new profile (no dot), to the version that last
+    /// saved the settings after an update (the dot shows until What's new is opened).</summary>
+    public string WhatsNewSeenVersion { get; set; } = "";
+
     /// <summary>Set on load when <see cref="WrittenByVersion"/> is newer than this build:
     /// that version. Not saved.</summary>
     [JsonIgnore]
     public string? OpenedFromNewerVersion { get; set; }
+}
+
+/// <summary>A song's local music video and its Video offset (<see cref="AppSettings.LocalMusicVideoOffsets"/>).</summary>
+public sealed class LocalMusicVideoOffset
+{
+    /// <summary>The clip the offset belongs to (full path); another clip for the song starts at 0.</summary>
+    public string Clip { get; set; } = string.Empty;
+
+    /// <summary>How far the clip runs ahead of the song, in ms (positive skips an intro that long).</summary>
+    public int OffsetMs { get; set; }
 }
 
 /// <summary>Names of the flowing-lyrics-background styles. Plugins add their own by layer name.</summary>

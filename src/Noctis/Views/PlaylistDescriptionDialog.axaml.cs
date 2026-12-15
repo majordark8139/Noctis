@@ -12,7 +12,8 @@ namespace Noctis.Views;
 /// <summary>
 /// The playlist's description pop-up: the same design as <see cref="AlbumDescriptionDialog"/>
 /// (rounded pill pop-up, blurred app behind, cover + name + fact chips, one filled editor).
-/// Save closes it (the view model's DescriptionSaved); Cancel, Esc and Alt+F4 drop the edit.
+/// Save closes it (the view model's DescriptionSaved); Cancel, Esc and Alt+F4 drop the edit; a
+/// click outside the card closes it only while the text is unchanged.
 /// </summary>
 public partial class PlaylistDescriptionDialog : Window
 {
@@ -26,6 +27,12 @@ public partial class PlaylistDescriptionDialog : Window
         // PillDialogHost while the close plays).
         CardRoot.AddHandler(KeyDownEvent, OnCardKeyDown, RoutingStrategies.Tunnel);
         DescriptionEditor.TextChanged += (_, _) => UpdateFooter();
+        DescriptionDialogs.CloseOnOutsidePress(this, CardRoot, DescriptionEditor,
+            () => _vm?.SaveDescriptionEditCommand.IsRunning == true,
+            () => _vm?.HasDescriptionChanges == true);
+        DiscardQuestion.FocusOnKeep = DescriptionEditor;
+        // Closing without the save drops the edit (OnClosed).
+        DiscardQuestion.Discarded += (_, _) => Close();
     }
 
     public PlaylistDescriptionDialog(PlaylistViewModel vm) : this()
@@ -108,7 +115,19 @@ public partial class PlaylistDescriptionDialog : Window
         DescriptionEditor.Focus();
     }
 
-    private void OnCancelClick(object? sender, RoutedEventArgs e) => Close();
+    private void OnCloseClick(object? sender, RoutedEventArgs e) => RequestClose();
+
+    /// <summary>The X and Esc (owner 12-11): unchanged text closes at once; an edit asks
+    /// "Discard changes?" first. Nothing while a save runs.</summary>
+    private void RequestClose()
+    {
+        if (_vm?.SaveDescriptionEditCommand.IsRunning == true) return;
+        if (_vm?.HasDescriptionChanges == true) DiscardQuestion.Show();
+        else Close();
+    }
+
+    /// <summary>The "Discard changes?" question is up (or opening).</summary>
+    internal bool IsDiscardQuestionOpen => DiscardQuestion.IsOpen;
 
     private void OnCardKeyDown(object? sender, KeyEventArgs e)
     {
@@ -120,11 +139,12 @@ public partial class PlaylistDescriptionDialog : Window
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        // Esc closes like Cancel (the host animates it out); not while a save is in flight.
+        // Esc is the X; on the "Discard changes?" question it means Keep Editing.
         if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None)
         {
             e.Handled = true;
-            if (_vm?.SaveDescriptionEditCommand.IsRunning != true) Close();
+            if (IsDiscardQuestionOpen) DiscardQuestion.KeepEditing();
+            else RequestClose();
             return;
         }
         base.OnKeyDown(e);

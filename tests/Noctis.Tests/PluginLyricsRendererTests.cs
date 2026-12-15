@@ -80,7 +80,7 @@ public class PluginLyricsRendererTests : IDisposable
     [Fact]
     public void TheKit_IsApi18_AndAnOlderHostRefusesTheCall()
     {
-        Assert.Equal("1.8", PluginApi.Version);
+        Assert.True(PluginApi.Minor >= 8); // 1.9 added the media servers' albums on top
         IPluginHost old = new OldHost();
         var ex = Assert.Throws<NotSupportedException>(() => old.RegisterLyricsRenderer(new TimedWords()));
         Assert.Contains("1.8", ex.Message);
@@ -106,7 +106,7 @@ public class PluginLyricsRendererTests : IDisposable
         Assert.Equal((1000d, 2100d), (info.StartMs!.Value, info.EndMs!.Value));
         Assert.Equal(new[] { new LyricsLineWord("Hello ", 1000, 1400), new LyricsLineWord("world", 1400, 2000) }, info.Words);
         Assert.Equal(LyricsLineVoice.Second, info.Voice);
-        Assert.Equal(new LyricsLineWord("(ooh)", 1500, null), Assert.Single(info.BackgroundWords));
+        Assert.Equal(new LyricsLineWord("ooh", 1500, null), Assert.Single(info.BackgroundWords)); // shown without brackets (12-10)
         Assert.Equal("Hallo Welt", info.Translation);
         Assert.Null(info.Romanization);
         Assert.Empty(info.RomanizationWords);

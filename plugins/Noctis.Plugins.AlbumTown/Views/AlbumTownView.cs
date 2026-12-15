@@ -105,7 +105,7 @@ public sealed partial class AlbumTownView : UserControl
 
         _search = new TextBox
         {
-            PlaceholderText = "Call an album to the plaza",
+            Watermark = "Call an album to the plaza",
             Width = 240,
             CornerRadius = new CornerRadius(999),
             Padding = new Thickness(14, 6),

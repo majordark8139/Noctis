@@ -130,7 +130,7 @@ public static class SubmissionCheck
         if (form[SubmissionForm.Author].Length > 60) r.Add(CheckLevel.Problem, "The author credit is longer than 60 characters.");
 
         var sha = form[SubmissionForm.Sha256].Trim();
-        if (sha.Length > 0 && (sha.Length != 64 || !sha.All(char.IsAsciiHexDigit)))
+        if (sha.Length > 0 && (sha.Length != 64 || !sha.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F'))))
             r.Add(CheckLevel.Problem, "The SHA-256 isn't 64 hex characters.");
 
         var source = form[SubmissionForm.Source];
