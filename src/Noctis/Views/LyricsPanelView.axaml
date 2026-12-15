@@ -315,8 +315,7 @@
              showed sliced letters (Discord 11-29). It is carried by the lines standing in
              it (LineEdgeFade), not by this container, where it made every sung word
              repaint the whole panel; text is smoothed in greys, as it was under that mask. -->
-        <Border x:Name="PanelLyricsHost" ClipToBounds="False" Margin="0,10,0,10"
-                TextOptions.TextRenderingMode="Antialias">
+        <Border x:Name="PanelLyricsHost" ClipToBounds="False" Margin="0,10,0,10">
 
             <ScrollViewer x:Name="PanelScrollViewer"
                           VerticalScrollBarVisibility="Hidden"

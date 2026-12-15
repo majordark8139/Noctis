@@ -1165,7 +1165,6 @@
                  with colour fringes, over a video too. Greys for all of them, as before. -->
             <Border x:Name="LyricsContentHost"
                     ClipToBounds="False"
-                    TextOptions.TextRenderingMode="Antialias"
                     VerticalAlignment="Stretch"
                     Margin="0,20,0,20">
 
