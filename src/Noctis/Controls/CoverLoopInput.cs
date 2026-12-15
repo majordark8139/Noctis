@@ -123,7 +123,7 @@ internal sealed class CoverLoopInput : MediaInput
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             return Read(file) is { } layout
-                ? new CoverLoopInput(path, layout, file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle))
+                ? new CoverLoopInput(path, layout, file.Length, File.GetLastWriteTimeUtc(path))
                 : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -227,7 +227,7 @@ internal sealed class CoverLoopInput : MediaInput
 
     private void CheckUnchanged()
     {
-        if (_stream!.Length != _fileLength || File.GetLastWriteTimeUtc(_stream.SafeFileHandle) != _fileWritten)
+        if (_stream!.Length != _fileLength || File.GetLastWriteTimeUtc(_path) != _fileWritten)
             throw new IOException("the loop file was written over");
     }
 

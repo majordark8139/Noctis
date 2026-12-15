@@ -122,12 +122,13 @@ public sealed class LrcLibPublisher(HttpClient http) : ILrcLibPublisher
     /// </summary>
     internal static long SolveChallenge(string prefix, string targetHex, CancellationToken ct = default)
     {
+        const int hashSize = 32;
         var target = Convert.FromHexString(targetHex);
-        if (target.Length != SHA256.HashSizeInBytes) throw new FormatException("The challenge target is not a SHA-256 digest.");
+        if (target.Length != hashSize) throw new FormatException("The challenge target is not a SHA-256 digest.");
         var prefixBytes = Encoding.UTF8.GetBytes(prefix);
         var input = new byte[prefixBytes.Length + 20];
         prefixBytes.CopyTo(input, 0);
-        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        Span<byte> digest = stackalloc byte[hashSize];
         for (long nonce = 0; ; nonce++)
         {
             if ((nonce & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();

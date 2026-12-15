@@ -75,6 +75,7 @@ public static class PlaylistOrder
 
         public int Compare(string? x, string? y)
         {
+#if NET10_0_OR_GREATER
             if (!_numericUnsupported)
             {
                 try
@@ -87,6 +88,7 @@ public static class PlaylistOrder
                     _numericUnsupported = true;
                 }
             }
+#endif
             return NaturalStringComparer.Instance.Compare(x, y);
         }
     }

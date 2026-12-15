@@ -588,7 +588,7 @@ internal static class ScrollBench
 
         private void OnEnd(ImmediateDrawingContext context)
         {
-            if (GpuSync && context.TryGetFeature<ISkiaSharpApiLeaseFeature>() is { } feature)
+            if (GpuSync && context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is ISkiaSharpApiLeaseFeature feature)
             {
                 using var lease = feature.Lease();
                 lease.GrContext?.Flush(true, true);
@@ -631,7 +631,7 @@ internal static class ScrollBench
                     var fraction = 1.0;
                     SkiaSharp.SKRectI clipRect = default;
                     SkiaSharp.SKRect wholeRect = default;
-                    if (context.TryGetFeature<ISkiaSharpApiLeaseFeature>() is { } feature)
+                    if (context.TryGetFeature(typeof(ISkiaSharpApiLeaseFeature)) is ISkiaSharpApiLeaseFeature feature)
                     {
                         using var lease = feature.Lease();
                         var clip = lease.SkCanvas.DeviceClipBounds;

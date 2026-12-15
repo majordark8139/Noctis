@@ -2922,30 +2922,6 @@ public partial class PlayerViewModel : ViewModelBase, IDiscScratchTarget
         // straight away, the shutdown's save could land first and the song start's snapshot after
         // it, so the next start resumed the song at 0:00 (seen in ScrobbleSettingsTests under load).
         Task save;
-        var debounce = !immediate &&
-            Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
-        if (debounce)
-        {
-            var token = Interlocked.Increment(ref _queueSaveDelayToken);
-            lock (_queueSaveLock)
-            {
-                _queueSaveChain = _queueSaveChain
-                    .ContinueWith(async _ =>
-                    {
-                        await Task.Delay(250).ConfigureAwait(false);
-                        if (Volatile.Read(ref _queueSaveDelayToken) != token) return;
-                        await _persistence.SaveQueueStateAsync(state).ConfigureAwait(false);
-                    }, TaskScheduler.Default)
-                    .Unwrap()
-                    .ContinueWith(t =>
-                    {
-                        if (t.IsFaulted && t.Exception?.GetBaseException() is { } ex)
-                            DebugLog.Write("Queue", $"Queue snapshot failed: {ex.GetType().Name}: {ex.Message}");
-                    }, TaskScheduler.Default);
-            }
-            return;
-        }
-
         lock (_queueSaveLock)
         {
             save = _queueSaveChain.ContinueWith(_ => _persistence.SaveQueueStateAsync(state), TaskScheduler.Default).Unwrap();

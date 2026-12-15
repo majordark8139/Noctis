@@ -262,8 +262,12 @@ public sealed class MetadataSearchService : IMetadataSearchService
     internal static ProviderOutcome Classify(HttpRequestException ex) => ex.StatusCode switch
     {
         HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable => ProviderOutcome.Busy,
+#if NET8_0_OR_GREATER
         null when ex.InnerException is SocketException || ex.HttpRequestError is HttpRequestError.NameResolutionError
                   or HttpRequestError.ConnectionError => ProviderOutcome.Offline,
+#else
+        null when ex.InnerException is SocketException or System.Net.WebException => ProviderOutcome.Offline,
+#endif
         _ => ProviderOutcome.Failed,
     };
 
