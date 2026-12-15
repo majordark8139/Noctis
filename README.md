@@ -77,7 +77,7 @@ For **Windows 7 SP1 (x64)**, download the dedicated self-contained portable pack
 > 2. Extract the contents directly into your existing Noctis folder, replacing/overwriting all files.
 > 3. Launch `Noctis.exe` directly from your portable folder.
 >
-> **In-App Updating for Future Releases (v1.6.9+)**: Starting with **v1.6.9**, a native portable self-update engine is built directly into Noctis. Future updates (e.g., v1.7.0+) will automatically update in-place: clicking **Settings → About → Check for updates → Install & restart** will download the new release `.zip`, stage and extract it natively, cleanly replace files in your existing portable folder, and restart Noctis without any installer, without touching the C: drive, and without creating Start Menu shortcuts.
+> **In-App Updating for Future Releases (v1.6.9+)**: Starting with **v1.6.9** (including **v1.7.2** and **v1.7.2.1 Beta 1**), a native portable self-update engine is built directly into Noctis. Future updates (e.g., **v1.8.0+**) will automatically update in-place: clicking **Settings → About → Check for updates → Install & restart** will download the new release `.zip`, stage and extract it natively, cleanly replace files in your existing portable folder, and restart Noctis without any installer, without touching the C: drive, and without creating Start Menu shortcuts.
 
 **Windows 7 Edition Highlights:**
 - **Zero prerequisites**: Fully self-contained .NET 6 package — simply extract and run `Noctis.exe` with no .NET runtime or desktop frameworks required.
@@ -165,9 +165,9 @@ problems on that repository.
 
 - Songs, Albums, Artists, Folders and Playlists, with smart playlists and ratings
 - Tag editor with artwork and metadata search (Deezer, MusicBrainz, Apple Music)
-- Artist pages with top songs, videos, biography and similar artists
-- Duplicate finder, file organizer and a Wishlist for albums you don't own yet
-- Listening stats with a monthly and yearly Wrap
+- Artist pages with `Video | Picture` toggle, top songs, latest release, biography, stat tiles, similar artists & **Not in Library** discovery tab
+- Duplicate finder (`Link & Save Space`), file organizer and a **Wishlist** for albums you don't own yet
+- Redesigned **Statistics** dashboard & multi-period **Noctis Wrap** (week, month, quarter, half-year, year, all time)
 
 ### Lyrics
 
@@ -186,7 +186,8 @@ problems on that repository.
 - [x] Liquid Glass translucent window mode
 - [x] Windows 7 SP1 native Aero Glass title bar with per-pixel Skia transparency
 - [x] Extended interface scaling options from 50% to 150% in 10% steps
-- [x] Resizable mini player with proportional scaling, search, queue, volume and karaoke lyrics (with zero-wedge rounded popups on Win7)
+- [x] Resizable mini player (**`Classic`**, **`Pill`** progress ring, and **`Sleeve`** designs) with **`Lyrics below`**, proportional scaling, quick **`⋯`** menu, search, queue, volume, and karaoke lyrics (with zero-wedge rounded popups on Win7)
+- [x] Redesigned floating **Player Bar** & matching glass **Sidebar** (`Ctrl+B` / drag-to-resize) with expanding volume capsule, hover timeline, and **Spread Controls** option
 - [x] Kawarp warped background, album pages tinted from the cover, accent color that can follow the album art
 - [x] Settings organized into 13 searchable pages
 
