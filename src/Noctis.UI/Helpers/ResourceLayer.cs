@@ -89,5 +89,5 @@ public sealed class ResourceLayer : ResourceProvider
             Notify();
     }
 
-    private void Notify() => Owner?.NotifyHostedResourcesChanged(ResourcesChangedEventArgs.Create());
+    private void Notify() => Owner?.NotifyHostedResourcesChanged(ResourcesChangedEventArgs.Empty);
 }

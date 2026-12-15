@@ -92,7 +92,8 @@ public sealed class PlatformFallbackFonts : FontCollectionBase
             if (string.Equals(script.Name, familyName, StringComparison.OrdinalIgnoreCase)) sample = script.Sample;
         if (sample < 0) return null;
 
-        var system = _fontManager().SystemFonts;
+        var fm = _fontManager();
+        var system = fm.SystemFonts;
         // The weight asked first, then the regular and bold faces: a script with one face (most
         // of Android's fallbacks) draws at any weight rather than not at all.
         foreach (var w in new[] { weight, FontWeight.Normal, FontWeight.Bold })
@@ -102,7 +103,7 @@ public sealed class PlatformFallbackFonts : FontCollectionBase
             var name = match.FontFamily.Name;
             // By name where the platform can; else the face the match itself left in the cache.
             if ((system.TryGetGlyphTypeface(name, style, w, stretch, out var face)
-                 || system.TryGetNearestMatch(name, style, w, stretch, out face))
+                 || fm.TryGetGlyphTypeface(match, out face))
                 && face.TryGetGlyph((uint)sample, out _))
                 return face;
         }
