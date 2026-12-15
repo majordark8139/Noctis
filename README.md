@@ -68,7 +68,7 @@ https://github.com/majordark8139/Noctis/releases/download/v1.6.9.2/noctis-demo.m
 ### 🪟 Windows 7 SP1 (64-bit) — Bit-Perfect Lossless Edition
 
 For **Windows 7 SP1 (x64)**, download the dedicated self-contained portable package from this repository:
-- 📦 **[Noctis-v1.7.2-Win7-x64.zip](https://github.com/majordark8139/Noctis/releases/download/v1.7.2/Noctis-v1.7.2-Win7-x64.zip)** (from [Release v1.7.2](https://github.com/majordark8139/Noctis/releases/tag/v1.7.2))
+- 📦 **[Noctis-v1.8.0-Win7-x64.zip](https://github.com/majordark8139/Noctis/releases/download/v1.8.0/Noctis-v1.8.0-Win7-x64.zip)** (from [Release v1.8.0](https://github.com/majordark8139/Noctis/releases/tag/v1.8.0))
 
 > [!IMPORTANT]
 > **Updating from v1.6.7 or v1.6.8**: The in-app updater in builds v1.6.7 and v1.6.8 cannot self-update due to an upstream installer mismatch (older builds expected an installer `.exe` and fail when downloading `.zip` archives). 
@@ -87,6 +87,8 @@ For **Windows 7 SP1 (x64)**, download the dedicated self-contained portable pack
 - **SkiaSharp Per-Pixel Transparency**: Full Aero Glass integration with zero black box, white wedge, or window clipping artifacts.
 - **Bit-Perfect Audio**: Direct WASAPI Exclusive Mode transport directly to your DAC with auto sample-rate matching (44.1 kHz up to 192 kHz).
 - **Dedicated Stop Button**: Halts playback and immediately frees exclusive audio hardware locks for other apps.
+- **Hardware Media Keys on Win7**: Native `WM_APPCOMMAND` and global `VK_MEDIA_*` hook so laptop `Fn + Play/Pause` and media keys work reliably on Windows 7 (even in the tray).
+- **HDD & Low-RAM Performance Tuned**: Pre-generated VLC plugin cache (`plugins.dat`), gentle background file warmer, off-thread artwork decode, and smart decoder thread caps tailored for 4 GB RAM / mechanical HDD laptops.
 - **High-DPI / Custom Scaling**: Expanded UI scaling range down to **50%** (50% to 150%) for customized display resolutions.
 
 ---
@@ -190,10 +192,10 @@ problems on that repository.
 
 ### Connect
 
-- Stream from Jellyfin, Navidrome or any Subsonic server
+- **Stream from Jellyfin, Navidrome, Ampache or any Subsonic server** (multiple servers supported)
 - Share your own library with Subsonic apps, or self-host `noctis-server` ([guide](docs/SELF-HOSTING.md))
 - Sync favorites, ratings, play counts and playlists between two computers (Settings › Account & Devices)
-- Last.fm and ListenBrainz scrobbling, Discord Rich Presence, media keys
+- Last.fm and ListenBrainz scrobbling (with exclusion rules), Discord Rich Presence (including paused cards & animated covers), hardware media keys (Win7 + Win10/11)
 - Plugins, with official ones a click away in Settings › Plugins
 
 ### Languages

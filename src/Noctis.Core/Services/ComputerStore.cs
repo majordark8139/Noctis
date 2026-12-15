@@ -63,7 +63,11 @@ internal class SecretProtector
         var nonce = RandomNumberGenerator.GetBytes(AesGcm.NonceByteSizes.MaxSize);
         var tag = new byte[AesGcm.TagByteSizes.MaxSize];
         var cipher = new byte[plain.Length];
+#if NET8_0_OR_GREATER
         using (var aes = new AesGcm(key, tag.Length)) aes.Encrypt(nonce, plain, cipher, tag);
+#else
+        using (var aes = new AesGcm(key)) aes.Encrypt(nonce, plain, cipher, tag);
+#endif
         return KeyringPrefix + Convert.ToBase64String([.. nonce, .. tag, .. cipher]);
     }
 
@@ -88,7 +92,11 @@ internal class SecretProtector
             var tagSize = AesGcm.TagByteSizes.MaxSize;
             if (bytes.Length < nonceSize + tagSize) return string.Empty;
             var plain = new byte[bytes.Length - nonceSize - tagSize];
+#if NET8_0_OR_GREATER
             using var aes = new AesGcm(key, tagSize);
+#else
+            using var aes = new AesGcm(key);
+#endif
             aes.Decrypt(bytes.AsSpan(0, nonceSize), bytes.AsSpan(nonceSize + tagSize), bytes.AsSpan(nonceSize, tagSize), plain);
             return Encoding.UTF8.GetString(plain);
         }
