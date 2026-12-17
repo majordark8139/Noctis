@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -48,12 +49,15 @@ public sealed class FullScreenPointerIdle : IDisposable
     private readonly IdlePointer _idle;
     private readonly DispatcherTimer _timer;
     private readonly List<IDisposable> _hidden = new();
+    private readonly HashSet<InputElement> _hiddenElements = new();
     private readonly List<IDisposable> _subscriptions = new();
     private readonly HashSet<Popup> _openPopups = new();
     private readonly HashSet<Control> _openToolTips = new();
     private Point? _lastPoint;
+    private IPointer? _lastPointer;
     private bool _buttonHeld;
     private bool _disposed;
+    private Win32Properties.CustomWndProcHookCallback? _win32WndProc;
 
     /// <param name="window">The window whose pointer hides while it is full screen and active.</param>
     /// <param name="applies">The page and the setting allow it (read on every <see cref="Sync"/>).</param>
@@ -85,6 +89,13 @@ public sealed class FullScreenPointerIdle : IDisposable
         _subscriptions.Add(Popup.IsOpenProperty.Changed.AddClassHandler<Popup>(OnPopupIsOpenChanged));
         _subscriptions.Add(ToolTip.IsOpenProperty.Changed.AddClassHandler<Control>(OnToolTipIsOpenChanged));
         _subscriptions.Add(InputElement.IsPointerOverProperty.Changed.AddClassHandler<InputElement>(OnPointerOverChanged));
+        _subscriptions.Add(TopLevel.PointerOverElementProperty.Changed.AddClassHandler<TopLevel>(OnTopLevelPointerOverElementChanged));
+        _subscriptions.Add(InputElement.PointerCaptureLostEvent.AddClassHandler<InputElement>(OnAnyPointerCaptureLost));
+        if (OperatingSystem.IsWindows())
+        {
+            _win32WndProc = OnWin32WndProc;
+            Win32Properties.AddWndProcHookCallback(window, _win32WndProc);
+        }
         Sync();
     }
 
@@ -111,8 +122,14 @@ public sealed class FullScreenPointerIdle : IDisposable
     {
         if (_disposed) return;
         var allowed = _window.WindowState == WindowState.FullScreen
+                      && _window.IsVisible
                       && _isActive()
                       && _applies();
+        if (!allowed)
+        {
+            _buttonHeld = false;
+            _lastPointer = null;
+        }
         var due = _idle.SetEnabled(allowed, NowMs());
         if (!allowed) _timer.Stop();
         else if (due is { } d) StartTimer(d);
@@ -123,17 +140,20 @@ public sealed class FullScreenPointerIdle : IDisposable
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
-        if (e.Property == Window.WindowStateProperty || e.Property == Visual.IsVisibleProperty) Sync();
+        if (e.Property == Window.WindowStateProperty
+            || e.Property == Visual.IsVisibleProperty
+            || e.Property == WindowBase.IsActiveProperty)
+            Sync();
     }
 
     private void OnPointerMoved(object? sender, PointerEventArgs e)
     {
         var at = e.GetPosition(_window);
+        NoteButtons(e);
         // Windows repeats a move at the same place (a window appearing under a still pointer, a
         // cursor change); only a real move shows the pointer.
         if (_lastPoint == at) return;
         _lastPoint = at;
-        NoteButtons(e);
         Wake();
     }
 
@@ -144,20 +164,31 @@ public sealed class FullScreenPointerIdle : IDisposable
         Wake();
     }
 
-    /// <summary>A button is down or something holds the pointer (a drag). On a release the
-    /// capture still stands while the event tunnels (the control lets go after it): only the
-    /// buttons count there.</summary>
     private void NoteButtons(PointerEventArgs e)
     {
+        _lastPointer = e.Pointer;
         var p = e.GetCurrentPoint(_window).Properties;
         _buttonHeld = p.IsLeftButtonPressed || p.IsRightButtonPressed || p.IsMiddleButtonPressed
-                      || p.IsXButton1Pressed || p.IsXButton2Pressed
-                      || (e.RoutedEvent != InputElement.PointerReleasedEvent && e.Pointer.Captured != null);
+                      || p.IsXButton1Pressed || p.IsXButton2Pressed;
+    }
+
+    private void OnAnyPointerCaptureLost(InputElement element, PointerCaptureLostEventArgs e)
+    {
+        if (ReferenceEquals(e.Pointer, _lastPointer)
+            && ReferenceEquals(TopLevel.GetTopLevel(element), _window))
+            _buttonHeld = false;
     }
 
     private void OnGotFocus(object? sender, GotFocusEventArgs e)
     {
         if (e.Source is TextBox) Wake();
+    }
+
+    private bool IsPopupForWindow(Popup popup)
+    {
+        var owner = TopLevel.GetTopLevel(popup.PlacementTarget ?? popup)
+                    ?? (popup.Parent is Visual parent ? TopLevel.GetTopLevel(parent) : null);
+        return owner == null || ReferenceEquals(owner, _window);
     }
 
     private void OnPopupIsOpenChanged(Popup popup, AvaloniaPropertyChangedEventArgs e)
@@ -166,8 +197,7 @@ public sealed class FullScreenPointerIdle : IDisposable
         {
             // A popup of another window (the mini player) is that window's business; one with no
             // window yet (a menu being built) counts.
-            var owner = TopLevel.GetTopLevel(popup.PlacementTarget ?? popup);
-            if (owner != null && !ReferenceEquals(owner, _window)) return;
+            if (!IsPopupForWindow(popup)) return;
             _openPopups.Add(popup);
             // A menu opened from the keyboard: the pointer comes back to work it.
             Wake();
@@ -198,7 +228,16 @@ public sealed class FullScreenPointerIdle : IDisposable
     {
         if (!_idle.IsHidden || e.NewValue is not true) return;
         if (!ReferenceEquals(TopLevel.GetTopLevel(element), _window)) return;
-        HideOn(element);
+        HideHierarchy(element);
+        _window.PlatformImpl?.SetCursor(HiddenCursor.PlatformImpl);
+    }
+
+    private void OnTopLevelPointerOverElementChanged(TopLevel topLevel, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (!_idle.IsHidden || !ReferenceEquals(topLevel, _window)) return;
+        if (e.NewValue is Visual over)
+            HideHierarchy(over);
+        _window.PlatformImpl?.SetCursor(HiddenCursor.PlatformImpl);
     }
 
     private void Wake()
@@ -229,10 +268,16 @@ public sealed class FullScreenPointerIdle : IDisposable
     /// <summary>What keeps the pointer (tests and diagnostics), or null.</summary>
     internal string? HeldBy()
     {
+        _openPopups.RemoveWhere(p => !p.IsOpen || !IsPopupForWindow(p));
+        _openToolTips.RemoveWhere(c => !ToolTip.GetIsOpen(c) || !ReferenceEquals(TopLevel.GetTopLevel(c), _window));
         if (_openPopups.Count > 0) return "popup " + _openPopups.First();
         if (_openToolTips.Count > 0) return "tooltip on " + _openToolTips.First();
-        if (_buttonHeld) return "button held";
-        if (_window.FocusManager?.GetFocusedElement() is TextBox box) return "text box " + box.Name;
+        var captured = _lastPointer?.Captured is Visual cap && ReferenceEquals(TopLevel.GetTopLevel(cap), _window);
+        if (_buttonHeld || captured) return "button held";
+        if (_window.FocusManager?.GetFocusedElement() is TextBox box
+            && box.IsEffectivelyVisible
+            && ReferenceEquals(TopLevel.GetTopLevel(box), _window))
+            return "text box " + box.Name;
         return OverControls();
     }
 
@@ -252,23 +297,57 @@ public sealed class FullScreenPointerIdle : IDisposable
     {
         if (_idle.IsHidden)
         {
-            if (_hidden.Count > 0) return;
             HideOn(_window);
             if (_lastPoint is { } at && _window.InputHitTest(at) is Visual hit)
-                for (Visual? v = hit; v != null && !ReferenceEquals(v, _window); v = v.GetVisualParent())
-                    if (v is InputElement element) HideOn(element);
+                HideHierarchy(hit);
+            if (((IInputRoot)_window).PointerOverElement is Visual over)
+                HideHierarchy(over);
+            _window.PlatformImpl?.SetCursor(HiddenCursor.PlatformImpl);
         }
         else
         {
+            var wasHidden = _hidden.Count > 0 || _hiddenElements.Count > 0;
             foreach (var token in _hidden) token.Dispose();
             _hidden.Clear();
+            _hiddenElements.Clear();
+            if (wasHidden)
+            {
+                var restored = ((IInputRoot)_window).PointerOverElement is InputElement over
+                    ? over.Cursor
+                    : _window.Cursor;
+                _window.PlatformImpl?.SetCursor(restored?.PlatformImpl);
+            }
         }
+    }
+
+    private void HideHierarchy(Visual leaf)
+    {
+        for (Visual? v = leaf; v != null && !ReferenceEquals(v, _window); v = v.GetVisualParent())
+            if (v is InputElement element) HideOn(element);
     }
 
     private void HideOn(InputElement element)
     {
+        if (!_hiddenElements.Add(element)) return;
         if (element.SetValue(InputElement.CursorProperty, HiddenCursor, BindingPriority.Animation) is { } token)
             _hidden.Add(token);
+    }
+
+    private const uint WM_SETCURSOR = 0x0020;
+    private const int HTCLIENT = 1;
+
+    [DllImport("user32.dll", EntryPoint = "SetCursor")]
+    private static extern IntPtr Win32SetCursor(IntPtr hCursor);
+
+    private IntPtr OnWin32WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_SETCURSOR && _idle.IsHidden && (lParam.ToInt64() & 0xFFFF) == HTCLIENT)
+        {
+            Win32SetCursor(IntPtr.Zero);
+            handled = true;
+            return new IntPtr(1);
+        }
+        return IntPtr.Zero;
     }
 
     private void OnWindowClosed(object? sender, EventArgs e) => Dispose();
@@ -281,8 +360,14 @@ public sealed class FullScreenPointerIdle : IDisposable
         _timer.Tick -= OnTimerTick;
         foreach (var s in _subscriptions) s.Dispose();
         _subscriptions.Clear();
+        if (_win32WndProc != null)
+        {
+            Win32Properties.RemoveWndProcHookCallback(_window, _win32WndProc);
+            _win32WndProc = null;
+        }
         foreach (var token in _hidden) token.Dispose();
         _hidden.Clear();
+        _hiddenElements.Clear();
         _window.RemoveHandler(InputElement.PointerMovedEvent, OnPointerMoved);
         _window.RemoveHandler(InputElement.PointerPressedEvent, OnPointerButton);
         _window.RemoveHandler(InputElement.PointerReleasedEvent, OnPointerButton);

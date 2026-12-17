@@ -91,8 +91,12 @@ public class FullScreenPointerIdleTests
     /// <summary>The cursor Avalonia last handed the platform for this window.</summary>
     internal static string PlatformCursor(Window w)
     {
-        var source = typeof(TopLevel).GetField("_source", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(w)!;
-        return source.GetType().GetField("_cursor", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(source)?.ToString() ?? "Arrow";
+        var source = typeof(TopLevel).GetField("_source", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(w);
+        var target = source ?? w;
+        var field = source != null
+            ? source.GetType().GetField("_cursor", BindingFlags.Instance | BindingFlags.NonPublic)
+            : typeof(TopLevel).GetField("_cursor", BindingFlags.Instance | BindingFlags.NonPublic);
+        return field!.GetValue(target)?.ToString() ?? "Arrow";
     }
 
     [AvaloniaFact]
@@ -577,5 +581,110 @@ public class FullScreenPointerIdleTests
         {
             FullScreenPointerIdle.ClockForTests = null;
         }
+    }
+
+    [AvaloniaFact]
+    public void AltTab_And_MinimizeRestore_WithRealIsActive_ResumeHidingAfterInactivity()
+    {
+        long now = 1_000;
+        var page = new Border();
+        var line = new Button { Width = 200, Height = 80, Cursor = new Cursor(StandardCursorType.Hand) };
+        page.Child = line;
+        var win = new Window { Width = 800, Height = 600, Content = page };
+        win.Show();
+        win.WindowState = WindowState.FullScreen;
+        win.PlatformImpl!.Activated?.Invoke();
+        Dispatcher.UIThread.RunJobs();
+
+        using var idle = new FullScreenPointerIdle(win, () => true, v => ReferenceEquals(v, page), clock: () => now);
+        try
+        {
+            Assert.True(win.IsActive);
+            var pt = line.TranslatePoint(new Point(40, 20), win)!.Value;
+            win.MouseMove(pt);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("Hand", PlatformCursor(win));
+
+            now += 3_100;
+            idle.FireTimerForTests();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(idle.IsPointerHidden);
+            Assert.Equal("None", PlatformCursor(win));
+
+            // Alt+Tab away and back (Activated fires before Window.IsActive becomes true).
+            win.PlatformImpl!.Deactivated?.Invoke();
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(win.IsActive);
+            Assert.False(idle.IsPointerHidden);
+            Assert.Equal("Hand", PlatformCursor(win));
+
+            win.PlatformImpl!.Activated?.Invoke();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(win.IsActive);
+            Assert.True(idle.IsTimerRunning);
+
+            now += 3_100;
+            idle.FireTimerForTests();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(idle.IsPointerHidden, $"held by: {idle.HeldBy()}");
+            Assert.Equal("None", PlatformCursor(win));
+
+            // Minimize / hide to tray and come back to full screen.
+            win.WindowState = WindowState.Minimized;
+            win.Hide();
+            win.PlatformImpl!.Deactivated?.Invoke();
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(idle.IsPointerHidden);
+
+            win.Show();
+            win.WindowState = WindowState.FullScreen;
+            win.PlatformImpl!.Activated?.Invoke();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(idle.IsTimerRunning);
+
+            now += 3_100;
+            idle.FireTimerForTests();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(idle.IsPointerHidden, $"held by: {idle.HeldBy()}");
+            Assert.Equal("None", PlatformCursor(win));
+        }
+        finally
+        {
+            win.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void CaptureLoss_And_DetachedToolTip_DoNotKeepPointerVisibleForever()
+    {
+        using var r = Make();
+        IPointer? captured = null;
+        r.Line.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
+        {
+            captured = e.Pointer;
+            e.Pointer.Capture(r.Line);
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+
+        r.MoveTo(r.Line);
+        r.Win.MouseDown(r.Center(r.Line), MouseButton.Left);
+        Dispatcher.UIThread.RunJobs();
+        Assert.NotNull(captured);
+        captured!.Capture(null); // lost without MouseUp (e.g. menu or Alt+Tab)
+        Dispatcher.UIThread.RunJobs();
+        r.Rest();
+        Assert.True(r.Idle.IsPointerHidden, $"held by: {r.Idle.HeldBy()}");
+
+        // ToolTip opened on a control that is then removed from the visual tree.
+        r.MoveTo(r.Line, dx: 4);
+        ToolTip.SetTip(r.Line, "tip");
+        ToolTip.SetIsOpen(r.Line, true);
+        Dispatcher.UIThread.RunJobs();
+        Assert.False(r.Idle.IsPointerHidden);
+        Assert.True(((Panel)r.Page.Child!).Children.Remove(r.Line));
+        Dispatcher.UIThread.RunJobs();
+        r.MoveTo(r.Line2);
+        r.Rest();
+        Assert.True(r.Idle.IsPointerHidden, $"held by: {r.Idle.HeldBy()}");
+        Assert.Equal("None", PlatformCursor(r.Win));
     }
 }
