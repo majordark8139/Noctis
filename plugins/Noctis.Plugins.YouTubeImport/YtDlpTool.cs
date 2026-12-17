@@ -69,13 +69,15 @@ public sealed class YtDlpTool
     /// <param name="toolsDirectory">Where the installed copy and its update state live.</param>
     /// <param name="overridePath">A user-set yt-dlp, or empty.</param>
     /// <param name="log">Receives log lines (the plugin passes them to the Noctis log).</param>
+    private bool _hasQuickJs;
+
     public YtDlpTool(HttpClient http, string toolsDirectory, Func<string> overridePath, Action<string>? log = null)
     {
         _http = http;
         _overridePath = overridePath;
         _log = log;
         ToolsDirectory = toolsDirectory;
-        Runner = RunProcessAsync;
+        Runner = (exe, args, onLine, ct) => RunProcessAsync(exe, args, onLine, ToolsDirectory, ct);
         LatestVersionFetcher = FetchLatestVersionAsync;
         Updater = ct => InstallCoreAsync(null, null, ct);
     }
@@ -390,17 +392,23 @@ public sealed class YtDlpTool
 
     private async Task<string?> JsRuntimeForAsync(string exe, CancellationToken ct)
     {
-        var (hasDeno, hasNode) = JsRuntimes ??= DetectJsRuntimes();
-        if (hasDeno || !hasNode) return null;
-        return YtDlpParsing.PickJsRuntime(hasDeno, hasNode, await GetVersionAsync(exe, ct).ConfigureAwait(false));
+        if (JsRuntimes is null)
+            JsRuntimes = DetectJsRuntimes();
+        var (hasDeno, hasNode) = JsRuntimes.Value;
+        var hasQjs = _hasQuickJs;
+        if (hasDeno || (!hasNode && !hasQjs)) return null;
+        return YtDlpParsing.PickJsRuntime(hasDeno, hasNode, hasQjs, await GetVersionAsync(exe, ct).ConfigureAwait(false));
     }
 
     private (bool HasDeno, bool HasNode) DetectJsRuntimes()
     {
         var win = OperatingSystem.IsWindows();
-        var result = (FindOnPath(win ? "deno.exe" : "deno") is not null, FindOnPath(win ? "node.exe" : "node") is not null);
-        Log("YtDlp.JsRuntimes", $"deno={result.Item1} node={result.Item2}");
-        return result;
+        var deno = ToolLocator.Find(win ? "deno.exe" : "deno", ToolsDirectory) is not null;
+        var node = ToolLocator.Find(win ? "node.exe" : "node", ToolsDirectory) is not null;
+        var qjs = ToolLocator.Find(win ? "qjs.exe" : "qjs", ToolsDirectory) is not null;
+        _hasQuickJs = qjs;
+        Log("YtDlp.JsRuntimes", $"deno={deno} node={node} quickjs={qjs}");
+        return (deno, node);
     }
 
     // ── Operations ────────────────────────────────────────────────────────────
@@ -609,7 +617,7 @@ public sealed class YtDlpTool
         catch { }
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(string exe, IReadOnlyList<string> args, Action<string>? onStdoutLine, CancellationToken ct)
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(string exe, IReadOnlyList<string> args, Action<string>? onStdoutLine, string? toolsDir, CancellationToken ct)
     {
         var psi = new ProcessStartInfo
         {
@@ -622,8 +630,8 @@ public sealed class YtDlpTool
             StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-        // yt-dlp finds deno/node on its own PATH: give it the folders the runtime was found in.
-        if (ToolLocator.ChildPath() is { } childPath) psi.Environment["PATH"] = childPath;
+        // yt-dlp finds deno/node/quickjs (and ffmpeg) on its own PATH: include ToolsDirectory + macOS dirs.
+        if (ToolLocator.ChildPath(toolsDir) is { } childPath) psi.Environment["PATH"] = childPath;
 
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("yt-dlp could not be started");
         using var reg = ct.Register(() => { try { if (!p.HasExited) p.Kill(true); } catch { } });

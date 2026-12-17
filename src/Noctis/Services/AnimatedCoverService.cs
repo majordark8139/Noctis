@@ -4,7 +4,7 @@ namespace Noctis.Services;
 
 public class AnimatedCoverService : IAnimatedCoverService
 {
-    private static readonly string[] SupportedExtensions = { ".mp4", ".webm" };
+    private static readonly string[] SupportedExtensions = { ".mp4", ".webm", ".gif" };
 
     private readonly IPersistenceService _persistence;
 
@@ -65,17 +65,21 @@ public class AnimatedCoverService : IAnimatedCoverService
         }
 
         // Last: a loop fetched on opening the album (GitHub #167). Anything the user saved wins.
-        var cached = _persistence.GetCachedAnimatedCoverPath(track.AlbumId);
-        return File.Exists(cached) ? cached : null;
+        foreach (var ext in SupportedExtensions)
+        {
+            var cached = _persistence.GetCachedAnimatedCoverPath(track.AlbumId, ext);
+            if (File.Exists(cached)) return cached;
+        }
+        return null;
     }
 
     public bool HasStoredCover(IReadOnlyList<Track> albumTracks)
     {
         if (albumTracks.Count == 0) return false;
         var albumId = albumTracks[0].AlbumId;
-        if (File.Exists(_persistence.GetCachedAnimatedCoverPath(albumId))) return true;
         foreach (var ext in SupportedExtensions)
         {
+            if (File.Exists(_persistence.GetCachedAnimatedCoverPath(albumId, ext))) return true;
             if (File.Exists(_persistence.GetAnimatedCoverPath(albumId, null, ext))) return true;
             foreach (var t in albumTracks)
                 if (File.Exists(_persistence.GetAnimatedCoverPath(albumId, t.Id, ext))) return true;
@@ -162,8 +166,11 @@ public class AnimatedCoverService : IAnimatedCoverService
         if (trackId is null)
         {
             // A saved album cover replaces a fetched one: the cached copy would only take up room.
-            var cached = _persistence.GetCachedAnimatedCoverPath(track.AlbumId);
-            if (File.Exists(cached)) try { File.Delete(cached); } catch { }
+            foreach (var other in SupportedExtensions)
+            {
+                var cached = _persistence.GetCachedAnimatedCoverPath(track.AlbumId, other);
+                if (File.Exists(cached)) try { File.Delete(cached); } catch { }
+            }
             // The album's new loop: the songs' copies of the same bytes are not needed any more.
             await Task.Run(() => DeleteSongCopiesOf(track.AlbumId, dst)).ConfigureAwait(false);
         }
@@ -186,9 +193,8 @@ public class AnimatedCoverService : IAnimatedCoverService
         {
             candidates.Add(_persistence.GetAnimatedCoverPath(track.AlbumId, track.Id, ext));
             candidates.Add(_persistence.GetAnimatedCoverPath(track.AlbumId, null, ext));
+            candidates.Add(_persistence.GetCachedAnimatedCoverPath(track.AlbumId, ext));
         }
-        // And the fetched one: Resolve falls back to it too, so leaving it kept the cover showing.
-        candidates.Add(_persistence.GetCachedAnimatedCoverPath(track.AlbumId));
 
         // The visible cover is held open by a LibVLC session; the UI releases it just
         // before this runs, but the session teardown is asynchronous — retry briefly
@@ -448,7 +454,7 @@ public class AnimatedCoverService : IAnimatedCoverService
         {
             var all = songPaths
                 .Concat(SupportedExtensions.Select(ext => _persistence.GetAnimatedCoverPath(album, null, ext)))
-                .Append(_persistence.GetCachedAnimatedCoverPath(album));
+                .Concat(SupportedExtensions.Select(ext => _persistence.GetCachedAnimatedCoverPath(album, ext)));
             if (all.Any(p => inUse(Path.GetFullPath(p)))) return (0, 0);
         }
 
@@ -463,9 +469,9 @@ public class AnimatedCoverService : IAnimatedCoverService
         }
 
         var songs = songPaths.OrderBy(p => p, StringComparer.Ordinal).Select(Print).OfType<Fingerprint>().ToList();
-        var cachePath = _persistence.GetCachedAnimatedCoverPath(album);
-        // A fetched loop on screen right now is left alone (AnimatedArtworkCache.Hold).
-        var cache = AnimatedArtworkCache.IsInUse(cachePath) ? null : Print(cachePath);
+        var cache = SupportedExtensions.Select(ext => _persistence.GetCachedAnimatedCoverPath(album, ext))
+            .Where(p => !AnimatedArtworkCache.IsInUse(p))
+            .Select(Print).OfType<Fingerprint>().FirstOrDefault();
         var saved = SupportedExtensions.Select(ext => _persistence.GetAnimatedCoverPath(album, null, ext))
             .Select(Print).OfType<Fingerprint>().FirstOrDefault();
 

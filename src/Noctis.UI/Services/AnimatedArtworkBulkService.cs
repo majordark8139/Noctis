@@ -82,6 +82,9 @@ public sealed class AnimatedArtworkBulkService
         _ledgerPath = ledgerPath;
     }
 
+    /// <summary>Optional fallback source (Colosseum animated GIF covers) when Apple Music has no match.</summary>
+    internal Func<string, string, CancellationToken, Task<IReadOnlyList<(ITunesArtworkService.AnimatedArtworkAlbum Album, double Score)>>>? FallbackFind { get; init; }
+
     /// <summary>The app's wiring: the iTunes/Apple Music service and the animated cover cache.</summary>
     public static AnimatedArtworkBulkService For(
         ITunesArtworkService itunes, IAnimatedCoverService covers, string? ledgerPath, Func<bool>? preferMaxQuality = null) => new(
@@ -92,6 +95,7 @@ public sealed class AnimatedArtworkBulkService
     {
         PreferMaxQuality = preferMaxQuality ?? (() => false),
         ShowsOwnCover = (rep, coverUrl, posterUrl, ct) => ShowsOwnCoverAsync(itunes, rep, coverUrl, posterUrl, ct),
+        FallbackFind = (album, artist, ct) => itunes.Colosseum.FindMatchingAlbumsAsync(album, artist, typed: false, ct),
     };
 
     /// <summary>The lookup alone (<see cref="FindAndDownloadAsync"/>, with the own-cover check), for
@@ -217,16 +221,39 @@ public sealed class AnimatedArtworkBulkService
     {
         var rep = album[0];
         var temp = Path.Combine(Path.GetTempPath(), $"noctis-bulkanim-{Guid.NewGuid():N}.mp4");
+        string? importPath = null;
         try
         {
             if (await FindAndDownloadAsync(album, gate, temp, PreferMaxQuality(), ct).ConfigureAwait(false) != AnimatedArtworkLookup.Saved) return false;
-            await _covers.ImportAsync(rep, temp, AnimatedCoverScope.Album).ConfigureAwait(false);
+            importPath = temp;
+            if (IsGifFile(temp))
+            {
+                var gifTemp = Path.ChangeExtension(temp, ".gif");
+                File.Move(temp, gifTemp, overwrite: true);
+                importPath = gifTemp;
+            }
+            await _covers.ImportAsync(rep, importPath, AnimatedCoverScope.Album).ConfigureAwait(false);
             return true;
         }
         finally
         {
             try { if (File.Exists(temp)) File.Delete(temp); } catch { /* temp file, best effort */ }
+            if (importPath != null && importPath != temp)
+                try { if (File.Exists(importPath)) File.Delete(importPath); } catch { /* temp file, best effort */ }
         }
+    }
+
+    internal static bool IsGifFile(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Span<byte> head = stackalloc byte[6];
+            if (fs.Read(head) < 6) return false;
+            return head[0] == (byte)'G' && head[1] == (byte)'I' && head[2] == (byte)'F'
+                   && head[3] == (byte)'8' && (head[4] == (byte)'7' || head[4] == (byte)'9') && head[5] == (byte)'a';
+        }
+        catch { return false; }
     }
 
     /// <summary>
@@ -286,15 +313,31 @@ public sealed class AnimatedArtworkBulkService
                 return AnimatedArtworkLookup.Saved;
             }
         }
+
+        if (FallbackFind != null)
+        {
+            var extras = await FallbackFind(title, artist, ct).ConfigureAwait(false);
+            foreach (var (extraAlbum, _) in extras)
+            {
+                if (extraAlbum.Variants.Count == 0) continue;
+                var variant = PickVariant(extraAlbum.Variants, preferMax);
+                if (!await _download(variant, destination, ct).ConfigureAwait(false))
+                {
+                    try { if (File.Exists(destination)) File.Delete(destination); } catch { /* best effort */ }
+                    continue;
+                }
+                DebugLog.Write(ITunesArtworkService.LogSource, $"auto: \"{title}\" by {artist} -> \"{extraAlbum.Title}\" ({variant.Label}, Colosseum)");
+                return AnimatedArtworkLookup.Saved;
+            }
+        }
         return anyCandidates ? AnimatedArtworkLookup.NoMatch : AnimatedArtworkLookup.NoCandidates;
     }
 
     /// <summary>
     /// The lookup's generation for <see cref="BulkRunLedger.Generation"/>: misses recorded by an
-    /// older lookup count as never checked. 1 = GitHub #229, other storefronts' editions asked
-    /// too; albums the US-only lookup missed get another try.
+    /// older lookup count as never checked. 1 = GitHub #229; 2 = includes Colosseum animated GIFs.
     /// </summary>
-    internal const int LookupGeneration = 1;
+    internal const int LookupGeneration = 2;
 
     /// <summary>
     /// The loop to download from a page's tiers (<c>ITunesArtworkService.PickTierVariants</c>:

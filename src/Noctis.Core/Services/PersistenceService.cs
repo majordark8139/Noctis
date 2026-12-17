@@ -686,6 +686,13 @@ public class PersistenceService : IPersistenceService
     public string GetCachedAnimatedCoverPath(Guid albumId)
         => Path.Combine(AnimatedCoverDirectory, "cache", $"{albumId}.mp4");
 
+    public string GetCachedAnimatedCoverPath(Guid albumId, string extension)
+    {
+        var ext = string.IsNullOrWhiteSpace(extension) ? ".mp4" : extension;
+        if (!ext.StartsWith('.')) ext = "." + ext;
+        return Path.Combine(AnimatedCoverDirectory, "cache", $"{albumId}{ext}");
+    }
+
     public void EnsureAnimatedCoverDir()
     {
         Directory.CreateDirectory(AnimatedCoverDirectory);

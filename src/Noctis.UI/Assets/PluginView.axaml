@@ -28,7 +28,7 @@
     <StyleInclude Source="avares://Noctis.UI/Assets/PillDialog.axaml" />
 
     <!-- ── Pop-ups in the window's overlay layer, so they can be frosted ── -->
-    <Style Selector="Popup">
+    <Style Selector="Window Popup">
         <Setter Property="ShouldUseOverlayLayer" Value="True" />
     </Style>
 

@@ -17,10 +17,10 @@ namespace Noctis.Services;
 public static class AnimatedCoverLocator
 {
     /// <summary>The loop's file types, as the desktop keeps them.</summary>
-    public static readonly IReadOnlyList<string> Extensions = new[] { ".mp4", ".webm" };
+    public static readonly IReadOnlyList<string> Extensions = new[] { ".mp4", ".webm", ".gif" };
 
-    /// <summary>The names an album's own loop has beside its music: <c>cover.mp4</c>, <c>cover.webm</c>.</summary>
-    public static readonly IReadOnlyList<string> SidecarNames = new[] { "cover.mp4", "cover.webm" };
+    /// <summary>The names an album's own loop has beside its music: <c>cover.mp4</c>, <c>cover.webm</c>, <c>cover.gif</c>.</summary>
+    public static readonly IReadOnlyList<string> SidecarNames = new[] { "cover.mp4", "cover.webm", "cover.gif" };
 
     /// <summary>
     /// True when <paramref name="path"/> is an album's own loop beside its music: named like
@@ -77,8 +77,11 @@ public static class AnimatedCoverLocator
                 if (File.Exists(p)) return p;
             }
 
-            var cached = persistence.GetCachedAnimatedCoverPath(albumId);
-            if (File.Exists(cached)) return cached;
+            foreach (var ext in Extensions)
+            {
+                var cached = persistence.GetCachedAnimatedCoverPath(albumId, ext);
+                if (File.Exists(cached)) return cached;
+            }
 
             foreach (var track in albumTracks)
                 foreach (var ext in Extensions)

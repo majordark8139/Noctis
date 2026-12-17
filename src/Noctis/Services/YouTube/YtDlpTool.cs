@@ -74,8 +74,10 @@ public sealed class YtDlpTool : IYouTubeVideoSource
     private readonly Func<string?> _cookiesFromBrowser;
     private readonly SemaphoreSlim _updateGate = new(1, 1);
     private readonly object _sessionLock = new();
+    private readonly AsyncLocal<bool> _suppressCookies = new();
     private Task<YtDlpUpdateStatus>? _sessionCheck;
     private (string Path, DateTime Stamp, string? Version)? _versionCache;
+    private bool _hasQuickJs;
 
     public string ToolsDirectory { get; }
 
@@ -100,7 +102,7 @@ public sealed class YtDlpTool : IYouTubeVideoSource
         _overridePath = overridePath;
         _cookiesFromBrowser = cookiesFromBrowser ?? (() => null);
         ToolsDirectory = Path.Combine(dataRoot, "tools");
-        Runner = RunProcessAsync;
+        Runner = (exe, args, onLine, ct) => RunProcessAsync(exe, args, onLine, ToolsDirectory, ct);
         LatestVersionFetcher = FetchLatestVersionAsync;
         Updater = ct => InstallCoreAsync(null, ct);
     }
@@ -153,9 +155,9 @@ public sealed class YtDlpTool : IYouTubeVideoSource
         try { return (read() ?? string.Empty).Trim(); } catch { return string.Empty; }
     }
 
-    private static string? FindOnPath(string exe)
+    private static string? FindOnPath(string exe, string? toolsDir = null)
     {
-        foreach (var dir in SearchDirs())
+        foreach (var dir in SearchDirs(toolsDir))
         {
             try
             {
@@ -168,17 +170,20 @@ public sealed class YtDlpTool : IYouTubeVideoSource
     }
 
     /// <summary>
-    /// PATH, then on macOS the Homebrew/MacPorts folders (the ones the ffmpeg lookup uses):
-    /// Noctis opened from Finder or the Dock gets launchd's minimal PATH, so a Homebrew
-    /// yt-dlp, deno or node was invisible there.
+    /// ToolsDirectory first, then PATH, then on macOS the Homebrew/MacPorts folders (the ones the
+    /// ffmpeg lookup uses): Noctis opened from Finder or the Dock gets launchd's minimal PATH, so a
+    /// Homebrew yt-dlp, deno, node, or quickjs was invisible there.
     /// </summary>
-    private static IEnumerable<string> SearchDirs()
+    private static IEnumerable<string> SearchDirs(string? toolsDir = null)
     {
-        var dirs = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(toolsDir) && Directory.Exists(toolsDir))
+            list.Add(toolsDir);
+        list.AddRange((Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
             .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Select(d => d.Trim()).Where(d => d.Length > 0);
-        if (OperatingSystem.IsMacOS()) dirs = dirs.Concat(AudioConverterService.MacPackageManagerBinDirs);
-        return dirs.Distinct(StringComparer.Ordinal);
+            .Select(d => d.Trim()).Where(d => d.Length > 0));
+        if (OperatingSystem.IsMacOS()) list.AddRange(AudioConverterService.MacPackageManagerBinDirs);
+        return list.Distinct(StringComparer.Ordinal);
     }
 
     /// <summary>Downloads the latest release asset into the tools folder (replacing an older copy).</summary>
@@ -447,17 +452,23 @@ public sealed class YtDlpTool : IYouTubeVideoSource
 
     private async Task<string?> JsRuntimeForAsync(string exe, CancellationToken ct)
     {
-        var (hasDeno, hasNode) = JsRuntimes ??= DetectJsRuntimes();
-        if (hasDeno || !hasNode) return null;
-        return YtDlpParsing.PickJsRuntime(hasDeno, hasNode, await GetVersionAsync(exe, ct).ConfigureAwait(false));
+        if (JsRuntimes is null)
+            JsRuntimes = DetectJsRuntimes();
+        var (hasDeno, hasNode) = JsRuntimes.Value;
+        var hasQjs = _hasQuickJs;
+        if (hasDeno || (!hasNode && !hasQjs)) return null;
+        return YtDlpParsing.PickJsRuntime(hasDeno, hasNode, hasQjs, await GetVersionAsync(exe, ct).ConfigureAwait(false));
     }
 
-    private static (bool HasDeno, bool HasNode) DetectJsRuntimes()
+    private (bool HasDeno, bool HasNode) DetectJsRuntimes()
     {
         var win = OperatingSystem.IsWindows();
-        var result = (FindOnPath(win ? "deno.exe" : "deno") is not null, FindOnPath(win ? "node.exe" : "node") is not null);
-        Log("YtDlp.JsRuntimes", $"deno={result.Item1} node={result.Item2}");
-        return result;
+        var deno = FindOnPath(win ? "deno.exe" : "deno", ToolsDirectory) is not null;
+        var node = FindOnPath(win ? "node.exe" : "node", ToolsDirectory) is not null;
+        var qjs = FindOnPath(win ? "qjs.exe" : "qjs", ToolsDirectory) is not null;
+        _hasQuickJs = qjs;
+        Log("YtDlp.JsRuntimes", $"deno={deno} node={node} quickjs={qjs}");
+        return (deno, node);
     }
 
     // ── Operations ────────────────────────────────────────────────────────────
@@ -591,32 +602,64 @@ public sealed class YtDlpTool : IYouTubeVideoSource
             // retry (it would only ask YouTube again). Cookie trouble never reached YouTube.
             throw Access(operation, kind, cookies, first);
         }
-        catch (YtDlpRunException first) when (YtDlpParsing.IsBlockedError(first.Stderr) && !ct.IsCancellationRequested)
+        catch (YtDlpRunException first) when (cookies != null && !ct.IsCancellationRequested && YtDlpParsing.ShouldRetryWithoutCookies(first.Stderr))
         {
-            if (!IsAppInstalled(exe))
-            {
-                var status = await SafeCheckAsync(force: false, ct).ConfigureAwait(false);
-                var version = status.InstalledVersion ?? await GetVersionAsync(exe, ct).ConfigureAwait(false);
-                throw new InvalidOperationException(YtDlpParsing.BlockedMessage(version, status.LatestVersion ?? LatestKnownVersion), first);
-            }
-
-            Log("YtDlp.BlockedRetry", operation);
-            try { onStatus?.Invoke(Localization.Loc.T("YtDlp.UpdatingRetrying")); } catch { }
-            var check = await SafeCheckAsync(force: true, ct).ConfigureAwait(false);
-            var retryExe = Resolve() ?? exe;
+            // Passing browser cookies without a JS runtime causes YouTube to drop playable streams
+            // ("Requested format is not available"). Retry once without cookies before giving up.
+            Log("YtDlp.CookieLessRetry", operation);
             try
             {
-                return await attempt(retryExe, await JsRuntimeForAsync(retryExe, ct).ConfigureAwait(false)).ConfigureAwait(false);
+                return await RunWithoutCookiesAsync(() => attempt(exe, await JsRuntimeForAsync(exe, ct).ConfigureAwait(false))).ConfigureAwait(false);
             }
-            catch (YtDlpRunException second) when (!ct.IsCancellationRequested && YtDlpParsing.ClassifyFailure(second.Stderr, cookies != null, second.Stdout) is var kind && kind != YtDlpFailureKind.Other)
+            catch (YtDlpRunException second) when (!ct.IsCancellationRequested && YtDlpParsing.IsBotCheckError(second.Stderr))
             {
-                throw Access(operation, kind, cookies, second);
+                throw Access(operation, YtDlpFailureKind.BotCheck, null, second);
             }
             catch (YtDlpRunException second) when (YtDlpParsing.IsBlockedError(second.Stderr) && !ct.IsCancellationRequested)
             {
-                var version = await GetVersionAsync(retryExe, ct).ConfigureAwait(false) ?? check.InstalledVersion;
-                throw new InvalidOperationException(YtDlpParsing.BlockedMessage(version, check.LatestVersion ?? LatestKnownVersion), second);
+                return await RunWithoutCookiesAsync(() => RetryBlockedAfterUpdateAsync(operation, exe, cookies: null, attempt, onStatus, second, ct)).ConfigureAwait(false);
             }
+        }
+        catch (YtDlpRunException first) when (YtDlpParsing.IsBlockedError(first.Stderr) && !ct.IsCancellationRequested)
+        {
+            return await RetryBlockedAfterUpdateAsync(operation, exe, cookies, attempt, onStatus, first, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<T> RunWithoutCookiesAsync<T>(Func<Task<T>> work)
+    {
+        var prev = _suppressCookies.Value;
+        _suppressCookies.Value = true;
+        try { return await work().ConfigureAwait(false); }
+        finally { _suppressCookies.Value = prev; }
+    }
+
+    private async Task<T> RetryBlockedAfterUpdateAsync<T>(
+        string operation, string exe, string? cookies, Func<string, string?, Task<T>> attempt, Action<string>? onStatus, YtDlpRunException first, CancellationToken ct)
+    {
+        if (!IsAppInstalled(exe))
+        {
+            var status = await SafeCheckAsync(force: false, ct).ConfigureAwait(false);
+            var version = status.InstalledVersion ?? await GetVersionAsync(exe, ct).ConfigureAwait(false);
+            throw new InvalidOperationException(YtDlpParsing.BlockedMessage(version, status.LatestVersion ?? LatestKnownVersion), first);
+        }
+
+        Log("YtDlp.BlockedRetry", operation);
+        try { onStatus?.Invoke(Localization.Loc.T("YtDlp.UpdatingRetrying")); } catch { }
+        var check = await SafeCheckAsync(force: true, ct).ConfigureAwait(false);
+        var retryExe = Resolve() ?? exe;
+        try
+        {
+            return await attempt(retryExe, await JsRuntimeForAsync(retryExe, ct).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        catch (YtDlpRunException second) when (!ct.IsCancellationRequested && YtDlpParsing.ClassifyFailure(second.Stderr, cookies != null, second.Stdout) is var kind && kind != YtDlpFailureKind.Other)
+        {
+            throw Access(operation, kind, cookies, second);
+        }
+        catch (YtDlpRunException second) when (YtDlpParsing.IsBlockedError(second.Stderr) && !ct.IsCancellationRequested)
+        {
+            var version = await GetVersionAsync(retryExe, ct).ConfigureAwait(false) ?? check.InstalledVersion;
+            throw new InvalidOperationException(YtDlpParsing.BlockedMessage(version, check.LatestVersion ?? LatestKnownVersion), second);
         }
     }
 
@@ -630,7 +673,8 @@ public sealed class YtDlpTool : IYouTubeVideoSource
     /// With the browser sign-in on (Settings), every YouTube run reads that browser's cookies.</summary>
     private async Task<(int ExitCode, string Stdout, string Stderr)> RunLoggedAsync(string operation, string exe, IReadOnlyList<string> args, Action<string>? onStdoutLine, CancellationToken ct)
     {
-        args = YtDlpParsing.WithCookiesFromBrowser(args, CookiesBrowser);
+        if (!_suppressCookies.Value)
+            args = YtDlpParsing.WithCookiesFromBrowser(args, CookiesBrowser);
         var version = await GetVersionAsync(exe, ct).ConfigureAwait(false);
         Log("YtDlp.Run",
             $"{operation} yt-dlp {version ?? "?"} ({(IsAppInstalled(exe) ? "app-installed" : exe)}) args: {string.Join(' ', args)}");
@@ -657,7 +701,7 @@ public sealed class YtDlpTool : IYouTubeVideoSource
         DebugLog.Write("YouTube", $"Warn: {action}: {message}");
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(string exe, IReadOnlyList<string> args, Action<string>? onStdoutLine, CancellationToken ct)
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(string exe, IReadOnlyList<string> args, Action<string>? onStdoutLine, string? toolsDir, CancellationToken ct)
     {
         var psi = new ProcessStartInfo
         {
@@ -670,8 +714,9 @@ public sealed class YtDlpTool : IYouTubeVideoSource
             StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-        // yt-dlp finds deno/node on its own PATH: give it the folders the runtime was found in.
-        if (OperatingSystem.IsMacOS()) psi.Environment["PATH"] = string.Join(Path.PathSeparator, SearchDirs());
+        // yt-dlp finds deno/node/quickjs and ffmpeg on its own PATH: include ToolsDirectory (and macOS folders).
+        if (OperatingSystem.IsMacOS() || (!string.IsNullOrWhiteSpace(toolsDir) && Directory.Exists(toolsDir)))
+            psi.Environment["PATH"] = string.Join(Path.PathSeparator, SearchDirs(toolsDir));
 
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("yt-dlp could not be started");
         using var reg = ct.Register(() => { try { if (!p.HasExited) p.Kill(true); } catch { } });

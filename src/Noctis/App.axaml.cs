@@ -42,19 +42,33 @@ public partial class App : Application
 
         // On Windows, route popups/tooltips to the overlay layer when the anchor lives in a
         // window with an OverlayLayer (eliminates Windows 7 Win32 square corners around rounded
-        // cards and tooltips). Native popups (MiniPlayer's "MorePopup", or tooltips hosted inside
-        // another native PopupRoot where no OverlayLayer exists) fall back cleanly without crashing.
-        Popup.IsOpenProperty.Changed.AddClassHandler<Popup>((popup, e) =>
+        // cards and tooltips). Sync before Popup.Open runs (on PlacementTarget/Parent/Child) AND
+        // cancel tooltips on detached controls so OverlayPopupHost never opens without an OverlayLayer.
+        if (OperatingSystem.IsWindows())
         {
-            if (e.NewValue is true && OperatingSystem.IsWindows())
+            static void SyncPopupOverlayLayer(Popup popup)
             {
                 var isMiniPlayerMenu = string.Equals(popup.Name, "MorePopup", StringComparison.Ordinal) ||
                                        (popup.Child is Border b && string.Equals(b.Name, "MenuCard", StringComparison.Ordinal));
                 var anchor = popup.PlacementTarget as Visual ?? popup.Parent as Visual ?? popup;
-                var hasOverlayLayer = !isMiniPlayerMenu && OverlayLayer.GetOverlayLayer(anchor) != null;
+                var hasOverlayLayer = !isMiniPlayerMenu && anchor != null && OverlayLayer.GetOverlayLayer(anchor) != null;
                 popup.ShouldUseOverlayLayer = hasOverlayLayer;
             }
-        });
+
+            ToolTip.ToolTipOpeningEvent.AddClassHandler<Control>((control, e) =>
+            {
+                if (TopLevel.GetTopLevel(control) is null)
+                    e.Cancel = true;
+            });
+
+            Popup.PlacementTargetProperty.Changed.AddClassHandler<Popup>((popup, _) => SyncPopupOverlayLayer(popup));
+            Popup.ParentProperty.Changed.AddClassHandler<Popup>((popup, _) => SyncPopupOverlayLayer(popup));
+            Popup.ChildProperty.Changed.AddClassHandler<Popup>((popup, _) => SyncPopupOverlayLayer(popup));
+            Popup.IsOpenProperty.Changed.AddClassHandler<Popup>((popup, e) =>
+            {
+                if (e.NewValue is true) SyncPopupOverlayLayer(popup);
+            });
+        }
 
         // Interface Size (GitHub #145): every window gets its scale host from here on.
         Noctis.Helpers.UiScale.Install();

@@ -1829,7 +1829,7 @@ public partial class MetadataViewModel : ViewModelBase
             AllowMultiple = false,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType(Noctis.Localization.Loc.T("Picker.Video")) { Patterns = new[] { "*.mp4", "*.webm", "*.m4v", "*.mov" } },
+                new FilePickerFileType(Noctis.Localization.Loc.T("Picker.Video")) { Patterns = new[] { "*.mp4", "*.webm", "*.m4v", "*.mov", "*.gif" } },
                 new FilePickerFileType(Noctis.Localization.Loc.T("Picker.AllFiles")) { Patterns = new[] { "*" } }
             }
         });
@@ -3094,7 +3094,7 @@ public partial class MetadataViewModel : ViewModelBase
             // edited: one song moved to another album leaves the rest of its old album behind,
             // and moving the loop took theirs away (copied instead, as the still cover is).
             // Never onto the shared Unknown-Album bucket (see the still cover above).
-            var loops = new[] { ".mp4", ".webm" }
+            var loops = new[] { ".mp4", ".webm", ".gif" }
                 .Select(ext => (Old: _persistence.GetAnimatedCoverPath(oldAlbumId, null, ext),
                                 New: _persistence.GetAnimatedCoverPath(_track.AlbumId, null, ext)))
                 .ToList();
@@ -3120,7 +3120,7 @@ public partial class MetadataViewModel : ViewModelBase
             var reKeyed = (_albumScoped && _albumTracks != null ? _albumTracks : new List<Track> { _track })
                 .Where(t => t.AlbumId == _track.AlbumId).ToList();
             var ownLoops = reKeyed
-                .SelectMany(t => new[] { ".mp4", ".webm" }.Select(ext => (Track: t, Path: _persistence.GetAnimatedCoverPath(oldAlbumId, t.Id, ext))))
+                .SelectMany(t => new[] { ".mp4", ".webm", ".gif" }.Select(ext => (Track: t, Path: _persistence.GetAnimatedCoverPath(oldAlbumId, t.Id, ext))))
                 .Where(x => File.Exists(x.Path)).ToList();
             if (ownLoops.Count > 0)
             {

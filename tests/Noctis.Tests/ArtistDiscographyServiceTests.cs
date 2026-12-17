@@ -73,12 +73,55 @@ public class ArtistDiscographyServiceTests
     [Theory]
     [InlineData("https://cdn-images.dzcdn.net/images/cover/x/250x250.jpg", true)]
     [InlineData("https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg", true)]
+    [InlineData("https://is1-ssl.mzstatic.com/image/thumb/Music/250x250bb.jpg", true)]
     [InlineData("http://cdn-images.dzcdn.net/images/cover/x/250x250.jpg", false)]
     [InlineData("https://evil.example/dzcdn.net/x.jpg", false)]
     [InlineData("https://dzcdn.net.evil.example/x.jpg", false)]
     [InlineData("file:///C:/x.jpg", false)]
     [InlineData("", false)]
     public void CoverUrl_OnlyDeezersPictureServers(string url, bool ok) => Assert.Equal(ok, ArtistDiscographyService.IsCoverUrl(url));
+
+    [Fact]
+    public async Task GetAsync_EmptyDeezer_FallsBackToItunes()
+    {
+        using var persistence = new TestPersistenceService();
+        var handler = new EmptyDeezerWithItunesFake();
+        var service = new ArtistDiscographyService(new HttpClient(handler), persistence);
+
+        var result = await service.GetAsync(Guid.NewGuid(), "Future");
+        Assert.False(result.Failed);
+        Assert.Equal(2, result.Releases.Count);
+        Assert.Contains(result.Releases, r => r.Title == "DS2 (Deluxe)" && r.Kind == "album" && r.Explicit);
+        Assert.Contains(result.Releases, r => r.Title == "Mask Off" && r.Kind == "single");
+        Assert.DoesNotContain(result.Releases, r => r.Title.Contains("Rollin"));
+    }
+
+    private sealed class EmptyDeezerWithItunesFake : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var url = request.RequestUri!.ToString();
+            if (url.StartsWith("https://api.deezer.com/search/artist", StringComparison.Ordinal))
+                return Json("""{"data":[{"id":165930,"name":"Future","nb_fan":4007442}]}""");
+            if (url.StartsWith("https://api.deezer.com/artist/", StringComparison.Ordinal))
+                return Json("""{"data":[],"total":0}""");
+            if (url.StartsWith("https://itunes.apple.com/search", StringComparison.Ordinal))
+                return Json("""{"resultCount":1,"results":[{"wrapperType":"artist","artistId":128050210,"artistName":"Future"}]}""");
+            if (url.StartsWith("https://itunes.apple.com/lookup", StringComparison.Ordinal))
+                return Json("""
+                {"resultCount":4,"results":[
+                  {"wrapperType":"artist","artistId":128050210,"artistName":"Future"},
+                  {"wrapperType":"collection","collectionId":1017053934,"artistName":"Future","collectionName":"DS2 (Deluxe)","collectionType":"Album","trackCount":18,"releaseDate":"2015-07-17T07:00:00Z","collectionExplicitness":"explicit","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg"},
+                  {"wrapperType":"collection","collectionId":1239615756,"artistName":"Future","collectionName":"Mask Off - Single","collectionType":"Album","trackCount":1,"releaseDate":"2017-04-18T07:00:00Z","collectionExplicitness":"explicit","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/y/100x100bb.jpg"},
+                  {"wrapperType":"collection","collectionId":1235159881,"artistName":"Calvin Harris","collectionName":"Rollin (feat. Future & Khalid) - Single","collectionType":"Album","trackCount":1,"releaseDate":"2017-05-12T07:00:00Z","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/z/100x100bb.jpg"}
+                ]}
+                """);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+
+        private static Task<HttpResponseMessage> Json(string json)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+    }
 
     [Theory]
     [InlineData("Michael Jackson", true)]

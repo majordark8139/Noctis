@@ -243,10 +243,13 @@ public static partial class YtDlpParsing
     /// Null = pass nothing (deno found, no node, or a yt-dlp too old/unknown for the flag).
     /// </summary>
     public static string? PickJsRuntime(bool hasDeno, bool hasNode, string? ytDlpVersion)
+        => PickJsRuntime(hasDeno, hasNode, hasQuickJs: false, ytDlpVersion);
+
+    public static string? PickJsRuntime(bool hasDeno, bool hasNode, bool hasQuickJs, string? ytDlpVersion)
     {
-        if (hasDeno || !hasNode) return null;
+        if (hasDeno || (!hasNode && !hasQuickJs)) return null;
         if (ParseVersion(ytDlpVersion) is null || CompareVersions(ytDlpVersion, JsRuntimesMinVersion) < 0) return null;
-        return "node";
+        return hasNode ? "node" : "quickjs";
     }
 
     // ── Versions / updates ────────────────────────────────────────────────────

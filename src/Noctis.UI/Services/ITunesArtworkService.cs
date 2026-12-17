@@ -47,11 +47,14 @@ public sealed partial class ITunesArtworkService
     internal const string LogSource = "AnimatedArt";
 
     private readonly HttpClient _http;
+    private ColosseumArtworkService? _colosseum;
 
     public ITunesArtworkService(HttpClient http)
     {
         _http = http;
     }
+
+    public ColosseumArtworkService Colosseum => _colosseum ??= new ColosseumArtworkService(_http);
 
     /// <summary>
     /// The user's own Apple storefront (from the OS region), searched alongside the US one for
@@ -173,6 +176,7 @@ public sealed partial class ITunesArtworkService
 
         public string Explicitness { get; init; } = string.Empty;
         public int ReleaseYear { get; init; }
+        public string SourceLabel { get; init; } = string.Empty;
     }
 
     /// <summary>
@@ -721,6 +725,8 @@ public sealed partial class ITunesArtworkService
         var parts = new List<Uri>();
         if (!variant.IsHls)
         {
+            if (!IsAppleMediaHost(variant.Url) && !ColosseumArtworkService.IsAllowedMediaUrl(variant.Url))
+                return false;
             parts.Add(new Uri(variant.Url));
         }
         else

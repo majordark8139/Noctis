@@ -357,4 +357,32 @@ public class YtDlpUpdateTests : IDisposable
         var args = fake.Runs.Single().ToList();
         Assert.Equal("node", args[args.IndexOf("--js-runtimes") + 1]);
     }
+
+    [Fact]
+    public async Task CookieFailureWithoutJsRuntime_RetriesWithoutCookiesAndSucceeds()
+    {
+        var fake = new Fake { Version = "2026.12.13" };
+        var tool = new YtDlpTool(new HttpClient(), _root, () => string.Empty, () => "chrome");
+        Directory.CreateDirectory(tool.ToolsDirectory);
+        File.WriteAllText(tool.InstalledPath, "old");
+        tool.JsRuntimes = (false, false);
+        tool.Runner = (exe, args, onLine, ct) =>
+        {
+            if (args.Count == 1 && args[0] == "--version") return Task.FromResult((0, fake.Version + "\n", string.Empty));
+            fake.Runs.Add(args);
+            var hasCookies = args.Contains("--cookies-from-browser");
+            if (hasCookies)
+            {
+                return Task.FromResult((1, string.Empty,
+                    "WARNING: [youtube] vid: Signature solving failed\nERROR: [youtube] vid: Requested format is not available.\n"));
+            }
+            return Task.FromResult((0, "https://rr2---sn-x.googlevideo.com/videoplayback?itag=137\n", string.Empty));
+        };
+
+        var stream = await tool.ResolveStreamUrlAsync("dQw4w9WgXcQ", 1080, CancellationToken.None);
+        Assert.StartsWith("https://", stream);
+        Assert.Equal(2, fake.Runs.Count);
+        Assert.Contains("--cookies-from-browser", fake.Runs[0]);
+        Assert.DoesNotContain("--cookies-from-browser", fake.Runs[1]);
+    }
 }

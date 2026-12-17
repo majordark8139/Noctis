@@ -108,6 +108,7 @@ public partial class MetadataViewModel
                     Year = !typed && int.TryParse(Year, out var year) ? year : 0,
                     TrackCount = !typed && _albumScoped ? SongCount : 0,
                 };
+                var colosseumTask = _itunes.Colosseum.FindMatchingAlbumsAsync(albumTerm, artist, typed, ct);
                 var ranked = await _itunes.FindAnimatedArtworkCandidatesAsync(query, AnimatedCandidatesToOpen, ct);
                 if (!Current()) return;
 
@@ -129,6 +130,12 @@ public partial class MetadataViewModel
                     if (!Current()) return;
                     matches += wider.Count;
                 }
+
+                var colosseumMatches = await colosseumTask;
+                if (!Current()) return;
+                foreach (var (colAlbum, colScore) in colosseumMatches)
+                    AddAnimatedResult(colAlbum, colScore, generation);
+                matches += colosseumMatches.Count;
 
                 noneDetail = matches == 0
                     ? Loc.T("Metadata.AnimNoMatches")
@@ -383,7 +390,11 @@ public partial class MetadataViewModel
                          && (generation == null || generation == _animatedSearchGeneration);
 
         // Streamed straight to the file (plain or HLS); a failed or cancelled download deletes it.
-        var tempPath = Path.Combine(Path.GetTempPath(), $"noctis-animatedcover-{Guid.NewGuid():N}.mp4");
+        var ext = variant.Url.EndsWith(".gif", StringComparison.OrdinalIgnoreCase)
+                  || variant.Codec.Equals("gif", StringComparison.OrdinalIgnoreCase)
+            ? ".gif"
+            : ".mp4";
+        var tempPath = Path.Combine(Path.GetTempPath(), $"noctis-animatedcover-{Guid.NewGuid():N}{ext}");
         if (!await _itunes!.DownloadHlsVariantAsMp4Async(variant, tempPath, ct, onProgress))
         {
             TryDeleteFile(tempPath);
@@ -437,6 +448,7 @@ public sealed partial class AnimatedArtworkSearchResult : ObservableObject, IArt
         get
         {
             var parts = new List<string>(3);
+            if (!string.IsNullOrEmpty(Album.SourceLabel)) parts.Add(Album.SourceLabel);
             if (Album.ReleaseYear > 0) parts.Add(Album.ReleaseYear.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (Album.Explicitness.Equals("cleaned", StringComparison.OrdinalIgnoreCase)) parts.Add(Loc.T("Metadata.AnimClean"));
             else if (Album.Explicitness.Equals("explicit", StringComparison.OrdinalIgnoreCase)) parts.Add(Loc.T("Metadata.AnimExplicit"));

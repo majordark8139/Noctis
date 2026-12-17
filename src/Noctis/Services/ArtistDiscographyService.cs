@@ -24,6 +24,8 @@ public sealed class ArtistDiscographyService
 {
     private const string DeezerSearchUrl = "https://api.deezer.com/search/artist";
     private const string DeezerArtistUrl = "https://api.deezer.com/artist/";
+    private const string ItunesSearchUrl = "https://itunes.apple.com/search";
+    private const string ItunesLookupUrl = "https://itunes.apple.com/lookup";
     internal const int PageSize = 100;
     internal const int MaxPages = 3;
     internal const int MaxReleases = PageSize * MaxPages;
@@ -51,7 +53,7 @@ public sealed class ArtistDiscographyService
 
     /// <summary>Bumped when the way the account is picked or the list is read changes, so lists
     /// cached by older logic are fetched again.</summary>
-    internal const int PickerVersion = 1;
+    internal const int PickerVersion = 2;
 
     /// <summary>True for a name the tab is offered for: not empty, not a stand-in for "no artist"
     /// or "many artists" (Deezer would answer with a stranger's catalogue).</summary>
@@ -132,9 +134,43 @@ public sealed class ArtistDiscographyService
         catch { }
     }
 
-    /// <summary>A search (unless pinned), then the album pages; an HTTP or Deezer error throws
-    /// so a failure is never cached as "nothing found".</summary>
+    /// <summary>Deezer first (pinned or searched), falling back to Apple's iTunes Search/Lookup
+    /// API when Deezer returns an empty discography or errors out. Throws only when no usable
+    /// answer could be obtained from either source.</summary>
     private async Task<List<DiscographyRelease>> FetchAsync(string artistName, long? pinnedDeezerId, CancellationToken ct)
+    {
+        Exception? deezerError = null;
+        try
+        {
+            var deezerReleases = await FetchFromDeezerAsync(artistName, pinnedDeezerId, ct).ConfigureAwait(false);
+            if (deezerReleases.Count > 0)
+                return deezerReleases;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            deezerError = ex;
+        }
+
+        try
+        {
+            var itunesReleases = await FetchFromItunesAsync(artistName, ct).ConfigureAwait(false);
+            if (itunesReleases.Count > 0)
+                return itunesReleases;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch when (deezerError != null)
+        {
+            throw deezerError;
+        }
+
+        if (deezerError != null)
+            throw deezerError;
+
+        return new List<DiscographyRelease>();
+    }
+
+    private async Task<List<DiscographyRelease>> FetchFromDeezerAsync(string artistName, long? pinnedDeezerId, CancellationToken ct)
     {
         long deezerId;
         if (pinnedDeezerId is > 0)
@@ -171,6 +207,22 @@ public sealed class ArtistDiscographyService
             if (!more || releases.Count >= MaxReleases) break;
         }
         return releases.Count > MaxReleases ? releases.GetRange(0, MaxReleases) : releases;
+    }
+
+    private async Task<List<DiscographyRelease>> FetchFromItunesAsync(string artistName, CancellationToken ct)
+    {
+        var searchJson = await GetTextAsync(
+            $"{ItunesSearchUrl}?term={Uri.EscapeDataString(artistName.Trim())}&media=music&entity=musicArtist&limit=10&country=us", ct).ConfigureAwait(false);
+        long itunesArtistId;
+        using (var doc = JsonDocument.Parse(searchJson))
+            itunesArtistId = ParseItunesArtistId(doc.RootElement, artistName);
+        if (itunesArtistId <= 0) return new List<DiscographyRelease>();
+
+        await Task.Delay(RequestPacingMs, ct).ConfigureAwait(false);
+        var lookupJson = await GetTextAsync(
+            $"{ItunesLookupUrl}?id={itunesArtistId}&entity=album&limit=200&sort=recent&country=us", ct).ConfigureAwait(false);
+        using var lookupDoc = JsonDocument.Parse(lookupJson);
+        return ParseItunesAlbums(lookupDoc.RootElement, artistName);
     }
 
     private async Task<string> GetTextAsync(string url, CancellationToken ct)
@@ -235,12 +287,14 @@ public sealed class ArtistDiscographyService
         }
     }
 
-    /// <summary>Only Deezer's picture servers, over https.</summary>
+    /// <summary>Deezer or Apple/iTunes picture servers, over https.</summary>
     internal static bool IsCoverUrl(string? url)
         => Uri.TryCreate(url, UriKind.Absolute, out var uri)
            && uri.Scheme == Uri.UriSchemeHttps
            && (uri.Host.Equals("dzcdn.net", StringComparison.OrdinalIgnoreCase)
-               || uri.Host.EndsWith(".dzcdn.net", StringComparison.OrdinalIgnoreCase));
+               || uri.Host.EndsWith(".dzcdn.net", StringComparison.OrdinalIgnoreCase)
+               || uri.Host.Equals("mzstatic.com", StringComparison.OrdinalIgnoreCase)
+               || uri.Host.EndsWith(".mzstatic.com", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Keeps the folder at <paramref name="max"/> files: the ones written longest ago go
     /// first (never <paramref name="keep"/>). Returns how many were deleted.</summary>
@@ -293,6 +347,109 @@ public sealed class ArtistDiscographyService
             });
         }
         return list;
+    }
+
+    internal static long ParseItunesArtistId(JsonElement root, string artistName)
+    {
+        if (!root.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
+            return 0;
+        var wanted = FoldArtist(artistName);
+        if (wanted.Length == 0) return 0;
+
+        long fallbackId = 0;
+        foreach (var item in results.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (!string.Equals(ReadString(item, "wrapperType"), "artist", StringComparison.OrdinalIgnoreCase)) continue;
+            var id = item.TryGetProperty("artistId", out var idNode) && idNode.ValueKind == JsonValueKind.Number && idNode.TryGetInt64(out var v) ? v : 0;
+            if (id <= 0) continue;
+            var name = FoldArtist(ReadString(item, "artistName"));
+            if (string.Equals(name, wanted, StringComparison.Ordinal))
+                return id;
+            if (fallbackId == 0 && (name.Replace("the ", "", StringComparison.Ordinal).Trim() == wanted.Replace("the ", "", StringComparison.Ordinal).Trim()))
+                fallbackId = id;
+        }
+        return fallbackId;
+    }
+
+    internal static List<DiscographyRelease> ParseItunesAlbums(JsonElement root, string artistName)
+    {
+        var list = new List<DiscographyRelease>();
+        if (!root.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
+            return list;
+
+        var wanted = FoldArtist(artistName);
+        foreach (var item in results.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (!string.Equals(ReadString(item, "wrapperType"), "collection", StringComparison.OrdinalIgnoreCase)) continue;
+            var id = item.TryGetProperty("collectionId", out var idNode) && idNode.ValueKind == JsonValueKind.Number && idNode.TryGetInt64(out var v) ? v : 0;
+            var title = ReadString(item, "collectionName").Trim();
+            var credit = ReadString(item, "artistName").Trim();
+            if (id <= 0 || title.Length == 0 || !IsMatchingReleaseArtist(credit, wanted)) continue;
+
+            var trackCount = item.TryGetProperty("trackCount", out var tcNode) && tcNode.ValueKind == JsonValueKind.Number && tcNode.TryGetInt32(out var tc) ? tc : 0;
+            var collType = ReadString(item, "collectionType");
+            string kind;
+            if (title.EndsWith(" - EP", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = "ep";
+                title = title[..^5].TrimEnd();
+            }
+            else if (title.EndsWith(" - Single", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = "single";
+                title = title[..^9].TrimEnd();
+            }
+            else if (collType.Contains("Compilation", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = "compile";
+            }
+            else if (trackCount is > 0 and <= 3)
+            {
+                kind = "single";
+            }
+            else
+            {
+                kind = "album";
+            }
+
+            var rawDate = ReadString(item, "releaseDate").Trim();
+            var date = rawDate.Length >= 10 && int.TryParse(rawDate.AsSpan(0, 4), out var y) && y >= 1000
+                ? rawDate[..10]
+                : string.Empty;
+            var cover = ReadString(item, "artworkUrl100").Trim();
+            if (cover.Length > 0)
+                cover = System.Text.RegularExpressions.Regex.Replace(cover, @"\d+x\d+bb\.(jpg|png|jpeg)$", "250x250bb.$1",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var isExplicit = string.Equals(ReadString(item, "collectionExplicitness"), "explicit", StringComparison.OrdinalIgnoreCase);
+
+            list.Add(new DiscographyRelease
+            {
+                DeezerId = id,
+                Title = title,
+                Kind = kind,
+                ReleaseDate = date,
+                CoverUrl = cover,
+                Explicit = isExplicit,
+            });
+        }
+        // Put explicit releases first on ties so DiscographyMatcher keeps the explicit edition badge.
+        return list.OrderByDescending(r => r.Explicit).ToList();
+    }
+
+    private static string FoldArtist(string value)
+        => DeezerArtistPhotos.FoldDiacritics(value).Trim().ToLowerInvariant();
+
+    private static bool IsMatchingReleaseArtist(string credit, string wantedFolded)
+    {
+        if (wantedFolded.Length == 0) return false;
+        var folded = FoldArtist(credit);
+        if (folded == wantedFolded) return true;
+        var parts = folded.Split(new[] { " & ", ", ", " x ", " feat. ", " ft. ", " + ", " / " },
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0) return false;
+        return parts[0] == wantedFolded || (parts.Length <= 2 && parts.Contains(wantedFolded, StringComparer.Ordinal));
     }
 
     private static string ReadString(JsonElement item, string property)

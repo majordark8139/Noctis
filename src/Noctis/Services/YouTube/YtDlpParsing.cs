@@ -144,14 +144,18 @@ public static partial class YtDlpParsing
 
     /// <summary>
     /// yt-dlp only enables deno by default and warns that YouTube extraction without a JS
-    /// runtime is deprecated. When deno is missing but node is on PATH, name node explicitly.
-    /// Null = pass nothing (deno found, no node, or a yt-dlp too old/unknown for the flag).
+    /// runtime is deprecated. When deno is missing, name node or quickjs explicitly.
+    /// Null = pass nothing (deno found, none available, or a yt-dlp too old/unknown for the flag).
     /// </summary>
     public static string? PickJsRuntime(bool hasDeno, bool hasNode, string? ytDlpVersion)
+        => PickJsRuntime(hasDeno, hasNode, hasQuickJs: false, ytDlpVersion);
+
+    /// <summary>Same as <see cref="PickJsRuntime(bool, bool, string?)"/> with QuickJS fallback.</summary>
+    public static string? PickJsRuntime(bool hasDeno, bool hasNode, bool hasQuickJs, string? ytDlpVersion)
     {
-        if (hasDeno || !hasNode) return null;
+        if (hasDeno || (!hasNode && !hasQuickJs)) return null;
         if (ParseVersion(ytDlpVersion) is null || CompareVersions(ytDlpVersion, JsRuntimesMinVersion) < 0) return null;
-        return "node";
+        return hasNode ? "node" : "quickjs";
     }
 
     // ── Versions / updates ────────────────────────────────────────────────────
@@ -222,6 +226,19 @@ public static partial class YtDlpParsing
                || stderr.Contains("403: Forbidden", StringComparison.OrdinalIgnoreCase)
                || stderr.Contains("Sign in to confirm you", StringComparison.OrdinalIgnoreCase)
                || stderr.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// True when yt-dlp ran with browser cookies without a usable JS challenge solver and
+    /// YouTube withdrew playable streams; retrying without cookies restores mobile/embedded clients.
+    /// </summary>
+    public static bool ShouldRetryWithoutCookies(string? stderr)
+    {
+        if (string.IsNullOrWhiteSpace(stderr) || IsBotCheckError(stderr)) return false;
+        return stderr.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase)
+               || stderr.Contains("Signature solving failed", StringComparison.OrdinalIgnoreCase)
+               || stderr.Contains("challenge solving failed", StringComparison.OrdinalIgnoreCase)
+               || stderr.Contains("Only images are available", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

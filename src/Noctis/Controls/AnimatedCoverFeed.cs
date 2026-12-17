@@ -10,6 +10,7 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using LibVLCSharp.Shared;
 using Noctis.Services;
+using SkiaSharp;
 
 namespace Noctis.Controls;
 
@@ -354,6 +355,10 @@ internal sealed class AnimatedCoverFeed
         private CoverLoopInput? _input;
         private readonly List<CoverLoopInput> _inputs = new();
         private int _inputFailed;
+        private readonly object _pixelGate = new();
+        private volatile bool _isGif;
+        private ManualResetEventSlim? _gifSignal;
+        private Thread? _gifThread;
 
         // VLC decodes straight into this pinned array, so a frame is copied exactly once
         // (into the bitmap) instead of native buffer → managed scratch → bitmap.
@@ -405,10 +410,15 @@ internal sealed class AnimatedCoverFeed
             _displayCb = OnDisplay;
         }
 
-        /// <summary>Worker thread: creates the player and starts the muted loop.</summary>
+        /// <summary>Worker thread: creates the player (or native GIF decoder) and starts the muted loop.</summary>
         public void Open(int consumers)
         {
             var source = _feed.Source;
+            if (IsGifSource(source))
+            {
+                OpenGif(source, consumers);
+                return;
+            }
             lock (_playerGate)
             {
                 if (IsDead) return; // closed before it started
@@ -442,6 +452,166 @@ internal sealed class AnimatedCoverFeed
                 }
             }
             ShutDown();
+        }
+
+        private static bool IsGifSource(string path)
+            => path.EndsWith(".gif", StringComparison.OrdinalIgnoreCase) || AnimatedArtworkBulkService.IsGifFile(path);
+
+        private void OpenGif(string source, int consumers)
+        {
+            SKData? data = null;
+            SKCodec? codec = null;
+            try
+            {
+                using (var fs = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var ms = new MemoryStream())
+                {
+                    fs.CopyTo(ms);
+                    data = SKData.CreateCopy(ms.ToArray());
+                }
+                codec = SKCodec.Create(data);
+                if (codec == null || codec.FrameCount < 2 || codec.Info.Width <= 0 || codec.Info.Height <= 0)
+                {
+                    codec?.Dispose();
+                    data.Dispose();
+                    ShutDown();
+                    return;
+                }
+
+                _isGif = true;
+                Volatile.Write(ref _aspectRatio, (double)codec.Info.Width / codec.Info.Height);
+                _sizeKnown = true;
+                _gifSignal = new ManualResetEventSlim(false);
+                var ownedCodec = codec;
+                var ownedData = data;
+                var thread = new Thread(() => RunGifLoop(ownedCodec, ownedData))
+                {
+                    IsBackground = true,
+                    Name = "Noctis.GifCover",
+                };
+                _gifThread = thread;
+                thread.Start();
+                DebugLogger.Info(DebugLogger.Category.Playback, "Cover.PlayGif",
+                    $"src={Path.GetFileName(source)} | frames={codec.FrameCount} | consumers={consumers}");
+            }
+            catch
+            {
+                codec?.Dispose();
+                data?.Dispose();
+                ShutDown();
+            }
+        }
+
+        private void RunGifLoop(SKCodec codec, SKData data)
+        {
+            var canvasInfo = new SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            var scaledInfo = new SKImageInfo(RenderSize, RenderSize, SKColorType.Bgra8888, SKAlphaType.Opaque);
+            using var canvasBmp = new SKBitmap(canvasInfo);
+            using var scaledBmp = new SKBitmap(scaledInfo);
+            using var canvas = new SKCanvas(scaledBmp);
+            using var paint = new SKPaint { IsAntialias = true };
+            var sampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
+            var frames = codec.FrameInfo;
+            var current = -1;
+
+            bool DecodeFrame(int target)
+            {
+                if (target == current) return true;
+                var required = frames[target].RequiredFrame;
+                int prior;
+                if (required < 0)
+                {
+                    canvasBmp.Erase(SKColors.Transparent);
+                    prior = -1;
+                }
+                else if (current >= required && current < target
+                         && frames[current].DisposalMethod != SKCodecAnimationDisposalMethod.RestorePrevious)
+                {
+                    prior = current;
+                }
+                else
+                {
+                    if (!DecodeFrame(required)) return false;
+                    prior = required;
+                }
+                var res = codec.GetPixels(canvasInfo, canvasBmp.GetPixels(), new SKCodecOptions(target, prior));
+                canvasBmp.NotifyPixelsChanged();
+                if (res is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+                {
+                    current = -1;
+                    return false;
+                }
+                current = target;
+                return true;
+            }
+
+            try
+            {
+                var index = -1;
+                var srcRect = new SKRect(0, 0, canvasInfo.Width, canvasInfo.Height);
+                var dstRect = new SKRect(0, 0, RenderSize, RenderSize);
+                while (!IsDead)
+                {
+                    if (_restingApplied)
+                    {
+                        _gifSignal?.Wait();
+                        _gifSignal?.Reset();
+                        continue;
+                    }
+
+                    index = (index + 1) % frames.Length;
+                    if (DecodeFrame(index))
+                    {
+                        canvas.Clear(SKColors.Black);
+                        using (var image = SKImage.FromBitmap(canvasBmp))
+                            canvas.DrawImage(image, srcRect, dstRect, sampling, paint);
+
+                        if (!IsDead && !_restingApplied)
+                        {
+                            lock (_pixelGate)
+                            {
+                                var srcPtr = scaledBmp.GetPixels();
+                                var rowBytes = scaledBmp.RowBytes;
+                                if (rowBytes == Stride)
+                                {
+                                    Marshal.Copy(srcPtr, _pixels, 0, BufferBytes);
+                                }
+                                else
+                                {
+                                    for (var y = 0; y < RenderSize; y++)
+                                        Marshal.Copy(srcPtr + y * rowBytes, _pixels, y * Stride, Stride);
+                                }
+                            }
+
+                            if (!_framePending)
+                            {
+                                _framePending = true;
+                                Dispatcher.UIThread.Post(() =>
+                                {
+                                    _framePending = false;
+                                    if (!IsDead) _feed.OnFrame(this);
+                                }, DispatcherPriority.Render);
+                            }
+                        }
+                    }
+
+                    var rawDelay = frames[index].Duration;
+                    var delayMs = rawDelay >= 20 ? rawDelay : 100;
+                    var pace = Math.Clamp(_wantedRate, 0.1f, 4f);
+                    var waitMs = Math.Clamp((int)Math.Round(delayMs / pace), 10, 5000);
+                    if (_gifSignal?.Wait(waitMs) == true)
+                        _gifSignal?.Reset();
+                }
+            }
+            catch
+            {
+                // Corrupt frame mid-stream: static cover remains beneath.
+            }
+            finally
+            {
+                codec.Dispose();
+                data.Dispose();
+            }
         }
 
         // LibVLC's event or input thread: the endless stream could not be played (a reader that
@@ -535,15 +705,18 @@ internal sealed class AnimatedCoverFeed
             var bitmap = _bitmaps[_nextBitmap];
             _nextBitmap = (_nextBitmap + 1) % _bitmaps.Length;
             using var fb = bitmap.Lock();
-            if (fb.RowBytes == Stride)
+            lock (_pixelGate)
             {
-                Marshal.Copy(_pixels, 0, fb.Address, BufferBytes);
+                if (fb.RowBytes == Stride)
+                {
+                    Marshal.Copy(_pixels, 0, fb.Address, BufferBytes);
+                    return bitmap;
+                }
+
+                for (var y = 0; y < RenderSize; y++)
+                    Marshal.Copy(_pixels, y * Stride, fb.Address + y * fb.RowBytes, Stride);
                 return bitmap;
             }
-
-            for (var y = 0; y < RenderSize; y++)
-                Marshal.Copy(_pixels, y * Stride, fb.Address + y * fb.RowBytes, Stride);
-            return bitmap;
         }
 
         private float _wantedRate = 1f;
@@ -562,6 +735,14 @@ internal sealed class AnimatedCoverFeed
             if (IsDead) return;
             _wantedRate = rate;
             _wantedPaused = paused;
+            if (_isGif)
+            {
+                _appliedRate = rate;
+                _appliedPaused = paused;
+                _restingApplied = paused;
+                try { _gifSignal?.Set(); } catch (ObjectDisposedException) { }
+                return;
+            }
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 lock (_playerGate)
@@ -601,8 +782,15 @@ internal sealed class AnimatedCoverFeed
             if (Interlocked.Exchange(ref _dead, 1) != 0) return;
             DebugLogger.Info(DebugLogger.Category.Playback, "Cover.Stop",
                 $"src={Path.GetFileName(_feed.Source)} | peakConsumers={peakConsumers}");
+            try { _gifSignal?.Set(); } catch (ObjectDisposedException) { }
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                if (_gifThread is { } gt)
+                {
+                    try { gt.Join(1000); } catch { }
+                    try { _gifSignal?.Dispose(); } catch { }
+                    _gifSignal = null;
+                }
                 lock (_playerGate)
                 {
                     var player = _player;

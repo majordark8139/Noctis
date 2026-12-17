@@ -151,8 +151,16 @@ public interface IPersistenceService
     /// the cache can never take one of those.
     /// </summary>
     string GetCachedAnimatedCoverPath(Guid albumId)
-        => Path.Combine(Path.GetDirectoryName(GetAnimatedCoverPath(albumId, null, ".mp4")) ?? string.Empty,
-            "cache", $"{albumId}.mp4");
+        => GetCachedAnimatedCoverPath(albumId, ".mp4");
+
+    /// <summary>Same cached animated cover path with a specific file extension (.mp4, .gif).</summary>
+    string GetCachedAnimatedCoverPath(Guid albumId, string extension)
+    {
+        var ext = string.IsNullOrWhiteSpace(extension) ? ".mp4" : extension;
+        if (!ext.StartsWith('.')) ext = "." + ext;
+        return Path.Combine(Path.GetDirectoryName(GetAnimatedCoverPath(albumId, null, ".mp4")) ?? string.Empty,
+            "cache", $"{albumId}{ext}");
+    }
 
     /// <summary>Ensures the animated_covers directory exists. Idempotent.</summary>
     void EnsureAnimatedCoverDir();

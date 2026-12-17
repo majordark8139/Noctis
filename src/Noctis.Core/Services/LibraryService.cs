@@ -2124,8 +2124,10 @@ public class LibraryService : ILibraryService
         {
             TryDelete(_persistence.GetArtworkPath(albumId));
             foreach (var ext in AnimatedCoverExtensions)
+            {
                 TryDelete(_persistence.GetAnimatedCoverPath(albumId, null, ext));
-            TryDelete(_persistence.GetCachedAnimatedCoverPath(albumId));
+                TryDelete(_persistence.GetCachedAnimatedCoverPath(albumId, ext));
+            }
         }
 
         foreach (var track in removedTracks)
@@ -2133,7 +2135,7 @@ public class LibraryService : ILibraryService
                 TryDelete(_persistence.GetAnimatedCoverPath(track.AlbumId, track.Id, ext));
     }
 
-    private static readonly string[] AnimatedCoverExtensions = { ".mp4", ".webm" };
+    private static readonly string[] AnimatedCoverExtensions = { ".mp4", ".webm", ".gif" };
 
     /// <summary>Album ids present in <paramref name="removedTracks"/> that no
     /// remaining track references.</summary>
@@ -3805,9 +3807,11 @@ public class LibraryService : ILibraryService
             if (pairs.Add((move.From, move.To)))
             {
                 CopyIfMissing(persistence.GetArtworkPath(move.From), persistence.GetArtworkPath(move.To));
-                CopyIfMissing(persistence.GetCachedAnimatedCoverPath(move.From), persistence.GetCachedAnimatedCoverPath(move.To));
                 foreach (var ext in AnimatedCoverExtensions)
+                {
+                    CopyIfMissing(persistence.GetCachedAnimatedCoverPath(move.From, ext), persistence.GetCachedAnimatedCoverPath(move.To, ext));
                     CopyIfMissing(persistence.GetAnimatedCoverPath(move.From, null, ext), persistence.GetAnimatedCoverPath(move.To, null, ext));
+                }
             }
             foreach (var ext in AnimatedCoverExtensions)
                 CopyIfMissing(persistence.GetAnimatedCoverPath(move.From, move.TrackId, ext), persistence.GetAnimatedCoverPath(move.To, move.TrackId, ext));
@@ -3831,9 +3835,11 @@ public class LibraryService : ILibraryService
         var live = tracks.Select(t => t.AlbumId).ToHashSet();
         foreach (var (from, to) in pairs.Where(p => !live.Contains(p.Item1)))
         {
-            DropCarried(persistence.GetCachedAnimatedCoverPath(from), persistence.GetCachedAnimatedCoverPath(to));
             foreach (var ext in AnimatedCoverExtensions)
+            {
+                DropCarried(persistence.GetCachedAnimatedCoverPath(from, ext), persistence.GetCachedAnimatedCoverPath(to, ext));
                 DropCarried(persistence.GetAnimatedCoverPath(from, null, ext), persistence.GetAnimatedCoverPath(to, null, ext));
+            }
         }
     }
 

@@ -31,6 +31,8 @@ public sealed class AnimatedArtworkCache
 
     public string PathFor(Guid albumId) => _persistence.GetCachedAnimatedCoverPath(albumId);
 
+    public string PathFor(Guid albumId, string extension) => _persistence.GetCachedAnimatedCoverPath(albumId, extension);
+
     /// <summary>Where a download lands until it is complete; not an .mp4, so nothing plays it half-written.</summary>
     internal string PartPathFor(Guid albumId) => PathFor(albumId) + ".part";
 
@@ -55,7 +57,11 @@ public sealed class AnimatedArtworkCache
     public string ArtistLogoPathFor(long appleArtistId) => Path.Combine(Folder, $"artist_{appleArtistId}.logo.png");
 
     /// <summary>Marks the album's cached loop as just used, so eviction takes it last.</summary>
-    public void Touch(Guid albumId) => TouchFile(PathFor(albumId));
+    public void Touch(Guid albumId)
+    {
+        foreach (var ext in new[] { ".mp4", ".webm", ".gif" })
+            TouchFile(PathFor(albumId, ext));
+    }
 
     /// <summary>Marks a cached file as just used, so eviction takes it last.</summary>
     internal void TouchFile(string path)
@@ -67,8 +73,20 @@ public sealed class AnimatedArtworkCache
 
     /// <summary>Moves a finished download into the cache as the album's loop.</summary>
     internal string Commit(Guid albumId, string partPath)
+        => Commit(albumId, ".mp4", partPath);
+
+    /// <summary>Moves a finished download into the cache as the album's loop under <paramref name="extension"/>.</summary>
+    internal string Commit(Guid albumId, string extension, string partPath)
     {
-        var path = CommitFile(PathFor(albumId), partPath);
+        var ext = string.IsNullOrWhiteSpace(extension) ? ".mp4" : extension;
+        if (!ext.StartsWith('.')) ext = "." + ext;
+        var path = CommitFile(PathFor(albumId, ext), partPath);
+        foreach (var other in new[] { ".mp4", ".webm", ".gif" })
+        {
+            if (string.Equals(other, ext, StringComparison.OrdinalIgnoreCase)) continue;
+            var stale = PathFor(albumId, other);
+            if (File.Exists(stale)) try { File.Delete(stale); } catch { }
+        }
         AnimatedCoverService.RaiseLoopStored(path);
         return path;
     }
@@ -84,7 +102,9 @@ public sealed class AnimatedArtworkCache
     private IEnumerable<FileInfo> Loops()
     {
         var dir = new DirectoryInfo(Folder);
-        return dir.Exists ? dir.EnumerateFiles("*.mp4") : Enumerable.Empty<FileInfo>();
+        return dir.Exists
+            ? dir.EnumerateFiles("*.mp4").Concat(dir.EnumerateFiles("*.gif"))
+            : Enumerable.Empty<FileInfo>();
     }
 
     /// <summary>Bytes the cached loops take up.</summary>
@@ -370,7 +390,8 @@ public sealed class AnimatedArtworkAutoFetcher
 
             // Removed (and blocked) on the page while the download ran.
             if (Cache.IsBlocked(id)) return null;
-            var path = Cache.Commit(id, part);
+            var ext = AnimatedArtworkBulkService.IsGifFile(part) ? ".gif" : ".mp4";
+            var path = Cache.Commit(id, ext, part);
             Cache.Trim(capBytes);
             return File.Exists(path) ? path : null;
         }
@@ -385,8 +406,8 @@ public sealed class AnimatedArtworkAutoFetcher
     {
         var existing = _covers.Resolve(rep);
         if (existing is null) return false;
-        if (string.Equals(existing, Cache.PathFor(rep.AlbumId), StringComparison.OrdinalIgnoreCase))
-            Cache.Touch(rep.AlbumId);
+        if (string.Equals(Path.GetDirectoryName(existing), Cache.Folder, StringComparison.OrdinalIgnoreCase))
+            Cache.TouchFile(existing);
         return true;
     }
 }
