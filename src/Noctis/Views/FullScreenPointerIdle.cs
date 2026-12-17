@@ -57,6 +57,7 @@ public sealed class FullScreenPointerIdle : IDisposable
     private IPointer? _lastPointer;
     private bool _buttonHeld;
     private bool _disposed;
+    private bool _isWin32Window;
     private Win32Properties.CustomWndProcHookCallback? _win32WndProc;
 
     /// <param name="window">The window whose pointer hides while it is full screen and active.</param>
@@ -91,8 +92,9 @@ public sealed class FullScreenPointerIdle : IDisposable
         _subscriptions.Add(InputElement.IsPointerOverProperty.Changed.AddClassHandler<InputElement>(OnPointerOverChanged));
         _subscriptions.Add(TopLevel.PointerOverElementProperty.Changed.AddClassHandler<TopLevel>(OnTopLevelPointerOverElementChanged));
         _subscriptions.Add(InputElement.PointerCaptureLostEvent.AddClassHandler<InputElement>(OnAnyPointerCaptureLost));
-        if (OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows() && window.TryGetPlatformHandle()?.Handle is { } hwnd && hwnd != IntPtr.Zero)
         {
+            _isWin32Window = true;
             _win32WndProc = OnWin32WndProc;
             Win32Properties.AddWndProcHookCallback(window, _win32WndProc);
         }
@@ -229,7 +231,7 @@ public sealed class FullScreenPointerIdle : IDisposable
         if (!_idle.IsHidden || e.NewValue is not true) return;
         if (!ReferenceEquals(TopLevel.GetTopLevel(element), _window)) return;
         HideHierarchy(element);
-        _window.PlatformImpl?.SetCursor(HiddenCursor.PlatformImpl);
+        if (_isWin32Window) Win32SetCursor(IntPtr.Zero);
     }
 
     private void OnTopLevelPointerOverElementChanged(TopLevel topLevel, AvaloniaPropertyChangedEventArgs e)
@@ -237,7 +239,7 @@ public sealed class FullScreenPointerIdle : IDisposable
         if (!_idle.IsHidden || !ReferenceEquals(topLevel, _window)) return;
         if (e.NewValue is Visual over)
             HideHierarchy(over);
-        _window.PlatformImpl?.SetCursor(HiddenCursor.PlatformImpl);
+        if (_isWin32Window) Win32SetCursor(IntPtr.Zero);
     }
 
     private void Wake()
@@ -302,7 +304,7 @@ public sealed class FullScreenPointerIdle : IDisposable
                 HideHierarchy(hit);
             if (((IInputRoot)_window).PointerOverElement is Visual over)
                 HideHierarchy(over);
-            _window.PlatformImpl?.SetCursor(HiddenCursor.PlatformImpl);
+            if (_isWin32Window) Win32SetCursor(IntPtr.Zero);
         }
         else
         {
@@ -310,13 +312,8 @@ public sealed class FullScreenPointerIdle : IDisposable
             foreach (var token in _hidden) token.Dispose();
             _hidden.Clear();
             _hiddenElements.Clear();
-            if (wasHidden)
-            {
-                var restored = ((IInputRoot)_window).PointerOverElement is InputElement over
-                    ? over.Cursor
-                    : _window.Cursor;
-                _window.PlatformImpl?.SetCursor(restored?.PlatformImpl);
-            }
+            if (wasHidden && _isWin32Window && ((IInputRoot)_window).PointerOverElement == null)
+                Win32SetCursor(Win32LoadCursor(IntPtr.Zero, new IntPtr(IdcArrow)));
         }
     }
 
@@ -335,9 +332,13 @@ public sealed class FullScreenPointerIdle : IDisposable
 
     private const uint WM_SETCURSOR = 0x0020;
     private const int HTCLIENT = 1;
+    private const int IdcArrow = 32512;
 
     [DllImport("user32.dll", EntryPoint = "SetCursor")]
     private static extern IntPtr Win32SetCursor(IntPtr hCursor);
+
+    [DllImport("user32.dll", EntryPoint = "LoadCursorW")]
+    private static extern IntPtr Win32LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
 
     private IntPtr OnWin32WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
