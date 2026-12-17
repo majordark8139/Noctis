@@ -609,7 +609,8 @@ public sealed class YtDlpTool : IYouTubeVideoSource
             Log("YtDlp.CookieLessRetry", operation);
             try
             {
-                return await RunWithoutCookiesAsync(() => attempt(exe, await JsRuntimeForAsync(exe, ct).ConfigureAwait(false))).ConfigureAwait(false);
+                return await RunWithoutCookiesAsync(async () =>
+                    await attempt(exe, await JsRuntimeForAsync(exe, ct).ConfigureAwait(false)).ConfigureAwait(false)).ConfigureAwait(false);
             }
             catch (YtDlpRunException second) when (!ct.IsCancellationRequested && YtDlpParsing.IsBotCheckError(second.Stderr))
             {
