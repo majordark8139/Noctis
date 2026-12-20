@@ -37,6 +37,20 @@ jobs:
       - name: Publish self-contained Windows 7 x64 package
         run: dotnet publish src/Noctis/Noctis.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ./dist/noctis-win7
 
+      - name: Bundle Windows 7-compatible ffmpeg
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-essentials_build.zip'
+          $expected = 'fa7d4d7e795db0e2503f49f105f46ed5852386f0cfdd819899be3b65ebde24fc'
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          $actual = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "ffmpeg.zip SHA-256 mismatch: got $actual" }
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract
+          Copy-Item (Get-ChildItem -Recurse ffmpeg-extract -Filter ffmpeg.exe | Select-Object -First 1).FullName ./dist/noctis-win7/ffmpeg.exe
+          if (-not (Test-Path ./dist/noctis-win7/ffmpeg.exe)) { throw "ffmpeg.exe missing from payload" }
+          Remove-Item ffmpeg.zip -Force
+          Remove-Item ffmpeg-extract -Recurse -Force
+
       - name: Verify PluginCheck and official Windows 7 plugins build
         shell: pwsh
         run: |

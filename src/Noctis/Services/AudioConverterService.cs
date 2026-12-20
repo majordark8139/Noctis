@@ -156,7 +156,15 @@ public sealed class AudioConverterService : IAudioConverterService
         var bundled = Path.Combine(appDir, exeName);
         if (File.Exists(bundled)) return bundled;
 
-        // 2) PATH.
+        // 2) Data folder's tools directory (alongside downloaded helpers like yt-dlp).
+        try
+        {
+            var dataTool = Path.Combine(AppPaths.DataRoot, "tools", exeName);
+            if (File.Exists(dataTool)) return dataTool;
+        }
+        catch { /* uninitialized or inaccessible data root — continue */ }
+
+        // 3) PATH.
         var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         var sep = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? ';' : ':';
         foreach (var dir in path.Split(sep, StringSplitOptions.RemoveEmptyEntries))
