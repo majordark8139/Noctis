@@ -1822,7 +1822,7 @@ public partial class MetadataViewModel : ViewModelBase
             // At display size, like the cached cover (LoadCachedCover): a full decode of a picked
             // 3000 px cover held 36 MB for a ~240 px preview. The chip reports the real size.
             _artworkSourceSize = SkiaArtworkDecoder.ReadPixelSize(_newArtworkData);
-            ShowsOwnTrackArtwork = false; // a picked cover applies album-wide
+            ShowsOwnTrackArtwork = !_albumScoped && !_multiSelect && HasOtherAlbumTracks(); // single-track edit stays on this track
             ArtworkPreview = Bitmap.DecodeToWidth(ms, 512);
             DisposePreview(oldArt);
             HasArtwork = true;
@@ -2017,7 +2017,7 @@ public partial class MetadataViewModel : ViewModelBase
             var oldArt = ArtworkPreview;
             // At display size; the chip reports the real size (see the file pick above).
             _artworkSourceSize = SkiaArtworkDecoder.ReadPixelSize(data);
-            ShowsOwnTrackArtwork = false; // a picked cover applies album-wide
+            ShowsOwnTrackArtwork = !_albumScoped && !_multiSelect && HasOtherAlbumTracks(); // single-track edit stays on this track
             ArtworkPreview = Bitmap.DecodeToWidth(ms, 512);
             DisposePreview(oldArt);
             HasArtwork = true;
@@ -2636,14 +2636,17 @@ public partial class MetadataViewModel : ViewModelBase
         }
     }
 
-    /// <summary>The songs whose embedded cover a new or removed cover rewrites: the whole
-    /// album (the persisted PNG is keyed by AlbumId and every track carries its own embedded
-    /// copy), or null when the cover is unchanged. A single-track edit resolves its album
-    /// from the library, as the Remove path always did, so the other tracks don't keep stale
-    /// embedded art that a later load resurrects.</summary>
+    private bool HasOtherAlbumTracks() =>
+        _library.Tracks.Any(t => t.AlbumId == _track.AlbumId && t.Id != _track.Id);
+
+    /// <summary>The songs whose embedded cover a new or removed cover rewrites: for a single-track
+    /// edit, ONLY that track (leaving the album cover and other tracks untouched); for album and
+    /// multi-select edits, every track in the edit.</summary>
     private List<Track>? ArtworkTargets()
     {
         if (_newArtworkData == null && !_artworkRemoved) return null;
+        if (!_albumScoped && !_multiSelect)
+            return new List<Track> { _track };
         var targets = _albumTracks
             ?? _library.Tracks.Where(t => t.AlbumId == _track.AlbumId).ToList();
         return targets.Count == 0 ? new List<Track> { _track } : targets;
@@ -2992,78 +2995,121 @@ public partial class MetadataViewModel : ViewModelBase
                 AddFailedWrite(failedWrites, path);
         }
 
-        // Handle artwork changes. Artwork is per-album in Noctis (the persisted PNG is keyed
-        // by AlbumId and every track carries its own embedded copy), so the new cover goes
-        // into every track of the album (ArtworkTargets) and each affected album's cached PNG.
+        // Handle artwork changes. Album / multi-select edits update the album cover and every
+        // targeted track. A single-track edit inside a multi-track album updates ONLY that track
+        // (its embedded tag and per-track cover cache), leaving the album cover and sibling tracks
+        // untouched.
+        var singleTrackInAlbum = !_albumScoped && !_multiSelect && HasOtherAlbumTracks();
         if (_newArtworkData != null && artTargets != null)
         {
             var art = _newArtworkData;
-            var albumIds = artTargets.Select(t => t.AlbumId).Distinct().ToList();
             var artHash = TrackArtwork.Fingerprint(art);
-            // A track already carrying this exact cover (its fingerprint, recorded at import
-            // and by every cover save) keeps its file: re-embedding the same bytes copied and
-            // rewrote the whole audio file for nothing.
             var embedTargets = artTargets
                 .Where(t => !string.Equals(t.ArtworkHash, artHash, StringComparison.Ordinal))
                 .ToList();
-            await Task.Run(() =>
+            if (singleTrackInAlbum)
             {
+                var failedArt = new HashSet<Track>();
+                await WriteEachFileAsync(embedTargets, t =>
+                {
+                    bool ok;
+                    try { ok = _metadata.WriteAlbumArt(t.FilePath, art); } catch { ok = false; }
+                    if (ok) return;
+                    lock (failedArt) failedArt.Add(t);
+                    AddFailedWrite(failedWrites, t.FilePath);
+                });
+                if (!failedArt.Contains(_track))
+                {
+                    var trackArtPath = _persistence.GetTrackArtworkPath(_track.Id);
+                    await Task.Run(() =>
+                    {
+                        _persistence.SaveTrackArtwork(_track.Id, art);
+                        _track.ArtworkHash = artHash;
+                    });
+                    ArtworkCache.Invalidate(trackArtPath);
+                    _track.AlbumArtworkPath = trackArtPath;
+                }
+            }
+            else
+            {
+                var albumIds = artTargets.Select(t => t.AlbumId).Distinct().ToList();
+                await Task.Run(() =>
+                {
+                    foreach (var albumId in albumIds)
+                        _persistence.SaveArtwork(albumId, art);
+                });
                 foreach (var albumId in albumIds)
-                    _persistence.SaveArtwork(albumId, art);
-            });
-            foreach (var albumId in albumIds)
-                ArtworkCache.Invalidate(_persistence.GetArtworkPath(albumId));
-            // A failed cover write (the playing track libVLC holds, a read-only file) leaves
-            // the old cover in that file: reported like a failed tag write, and that track
-            // keeps the fingerprint matching what is still on disk.
-            var failedArt = new HashSet<Track>();
-            await WriteEachFileAsync(embedTargets, t =>
-            {
-                bool ok;
-                try { ok = _metadata.WriteAlbumArt(t.FilePath, art); } catch { ok = false; }
-                if (ok) return;
-                lock (failedArt) failedArt.Add(t);
-                AddFailedWrite(failedWrites, t.FilePath);
-            });
-            await Task.Run(() =>
-            {
-                foreach (var t in artTargets) t.AlbumArtworkPath = null;
-                ClearOwnTrackArtwork(artTargets.Where(t => !failedArt.Contains(t)).ToList(), art);
-            });
-            foreach (var t in artTargets)
-                ArtworkCache.Invalidate(_persistence.GetTrackArtworkPath(t.Id));
+                    ArtworkCache.Invalidate(_persistence.GetArtworkPath(albumId));
+                // A failed cover write (the playing track libVLC holds, a read-only file) leaves
+                // the old cover in that file: reported like a failed tag write, and that track
+                // keeps the fingerprint matching what is still on disk.
+                var failedArt = new HashSet<Track>();
+                await WriteEachFileAsync(embedTargets, t =>
+                {
+                    bool ok;
+                    try { ok = _metadata.WriteAlbumArt(t.FilePath, art); } catch { ok = false; }
+                    if (ok) return;
+                    lock (failedArt) failedArt.Add(t);
+                    AddFailedWrite(failedWrites, t.FilePath);
+                });
+                await Task.Run(() =>
+                {
+                    foreach (var t in artTargets) t.AlbumArtworkPath = null;
+                    ClearOwnTrackArtwork(artTargets.Where(t => !failedArt.Contains(t)).ToList(), art);
+                });
+                foreach (var t in artTargets)
+                    ArtworkCache.Invalidate(_persistence.GetTrackArtworkPath(t.Id));
+            }
         }
         else if (_artworkRemoved && artTargets != null)
         {
-            // Artwork in this app is per-album: the persisted PNG is keyed by
-            // AlbumId, and every track of that album carries its own embedded
-            // copy in the audio tag. Clearing only _track.FilePath leaves the
-            // other album tracks with intact embedded art, so any later load
-            // path (LoadArtwork, library import) re-extracts and resurrects
-            // the cover. Strip the tag from every track of the album.
-            // Failed strips are reported and keep their fingerprint, as for a new cover above.
-            var failedArt = new HashSet<Track>();
-            await WriteEachFileAsync(artTargets, t =>
+            if (singleTrackInAlbum)
             {
-                bool ok;
-                try { ok = _metadata.WriteAlbumArt(t.FilePath, null); } catch { ok = false; }
-                if (ok) return;
-                lock (failedArt) failedArt.Add(t);
-                AddFailedWrite(failedWrites, t.FilePath);
-            });
-            // Delete the persisted cache file too — invalidating the in-memory
-            // cache alone leaves the PNG on disk, so the next album load reads
-            // it back and the cover appears to "un-remove" itself.
-            var artPath = _persistence.GetArtworkPath(_track.AlbumId);
-            await Task.Run(() =>
+                var failedArt = new HashSet<Track>();
+                await WriteEachFileAsync(artTargets, t =>
+                {
+                    bool ok;
+                    try { ok = _metadata.WriteAlbumArt(t.FilePath, null); } catch { ok = false; }
+                    if (ok) return;
+                    lock (failedArt) failedArt.Add(t);
+                    AddFailedWrite(failedWrites, t.FilePath);
+                });
+                if (!failedArt.Contains(_track))
+                {
+                    var trackArtPath = _persistence.GetTrackArtworkPath(_track.Id);
+                    await Task.Run(() =>
+                    {
+                        _track.ArtworkHash = null;
+                        _persistence.DeleteTrackArtwork(_track.Id);
+                    });
+                    ArtworkCache.Invalidate(trackArtPath);
+                    _track.AlbumArtworkPath = null;
+                }
+            }
+            else
             {
-                foreach (var t in artTargets) t.AlbumArtworkPath = null;
-                ClearOwnTrackArtwork(artTargets.Where(t => !failedArt.Contains(t)).ToList(), null);
-                try { if (File.Exists(artPath)) File.Delete(artPath); } catch { }
-            });
-            foreach (var t in artTargets)
-                ArtworkCache.Invalidate(_persistence.GetTrackArtworkPath(t.Id));
-            ArtworkCache.Invalidate(artPath);
+                // Album / multi-select removal: strip embedded art from every targeted track and
+                // delete the album cache file so no later load resurrects the cover.
+                var failedArt = new HashSet<Track>();
+                await WriteEachFileAsync(artTargets, t =>
+                {
+                    bool ok;
+                    try { ok = _metadata.WriteAlbumArt(t.FilePath, null); } catch { ok = false; }
+                    if (ok) return;
+                    lock (failedArt) failedArt.Add(t);
+                    AddFailedWrite(failedWrites, t.FilePath);
+                });
+                var artPath = _persistence.GetArtworkPath(_track.AlbumId);
+                await Task.Run(() =>
+                {
+                    foreach (var t in artTargets) t.AlbumArtworkPath = null;
+                    ClearOwnTrackArtwork(artTargets.Where(t => !failedArt.Contains(t)).ToList(), null);
+                    try { if (File.Exists(artPath)) File.Delete(artPath); } catch { }
+                });
+                foreach (var t in artTargets)
+                    ArtworkCache.Invalidate(_persistence.GetTrackArtworkPath(t.Id));
+                ArtworkCache.Invalidate(artPath);
+            }
         }
         else if (oldAlbumId != _track.AlbumId)
         {
