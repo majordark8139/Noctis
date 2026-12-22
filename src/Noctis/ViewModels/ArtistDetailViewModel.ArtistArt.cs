@@ -109,9 +109,9 @@ public partial class ArtistDetailViewModel
     {
         try
         {
-            var ink = await Task.Run(() => LogoInk(path), ct);
+            var (trimmed, ink) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path)), ct);
             if (ct.IsCancellationRequested) return;
-            ShowLogo(new ShownLogo(path, ink, true, null));
+            ShowLogo(new ShownLogo(path, ink, true, null), invalidate: trimmed);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
@@ -147,7 +147,7 @@ public partial class ArtistDetailViewModel
         StartArtistLogo(HasArtistVideo ? Task.CompletedTask : ArtistVideoTask);
     }
 
-    /// <summary>Validates an image file and converts non-PNG formats to PNG; valid PNG bytes are kept as-is.</summary>
+    /// <summary>Validates an image file, trims empty transparent margins, and saves as PNG.</summary>
     internal static byte[]? ToPngBytes(byte[] data)
     {
         if (data.Length == 0) return null;
@@ -155,8 +155,10 @@ public partial class ArtistDetailViewModel
         {
             using var bitmap = SkiaSharp.SKBitmap.Decode(data);
             if (bitmap == null || bitmap.Width == 0 || bitmap.Height == 0) return null;
-            if (ArtistLogoService.IsPng(data)) return data;
-            using var encoded = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            using var trimmed = TrimTransparentBitmap(bitmap);
+            if (trimmed == null && ArtistLogoService.IsPng(data)) return data;
+            var target = trimmed ?? bitmap;
+            using var encoded = target.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
             return encoded?.ToArray();
         }
         catch (Exception ex)
@@ -166,9 +168,87 @@ public partial class ArtistDetailViewModel
         }
     }
 
+    /// <summary>Trims transparent padding around a downloaded logo PNG (fanart.tv pads to 800×310);
+    /// returns null when already tight or invalid so the original bytes stay untouched.</summary>
+    internal static byte[]? TrimTransparentMargins(byte[] data)
+    {
+        if (data.Length == 0) return null;
+        try
+        {
+            using var bitmap = SkiaSharp.SKBitmap.Decode(data);
+            if (bitmap == null || bitmap.Width == 0 || bitmap.Height == 0) return null;
+            using var trimmed = TrimTransparentBitmap(bitmap);
+            if (trimmed == null) return null;
+            using var encoded = trimmed.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            return encoded?.ToArray();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Artist", $"Trimming artist logo failed: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    /// <summary>Trims transparent margins from an already-cached logo PNG on disk. Returns true if replaced.</summary>
+    internal static bool TrimLogoFileInPlace(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            var original = File.ReadAllBytes(path);
+            if (TrimTransparentMargins(original) is not { } trimmed || trimmed.Length == 0) return false;
+            var tmp = path + ".trim.tmp";
+            File.WriteAllBytes(tmp, trimmed);
+            File.Move(tmp, path, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Returns a tightly cropped copy excluding transparent border pixels (alpha &lt; 16),
+    /// or null when already tight or fully transparent.</summary>
+    private static SkiaSharp.SKBitmap? TrimTransparentBitmap(SkiaSharp.SKBitmap bitmap)
+    {
+        var w = bitmap.Width;
+        var h = bitmap.Height;
+        if (w <= 1 || h <= 1) return null;
+
+        int minX = w, minY = h, maxX = -1, maxY = -1;
+        for (var y = 0; y < h; y++)
+        {
+            for (var x = 0; x < w; x++)
+            {
+                if (bitmap.GetPixel(x, y).Alpha < 16) continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+        if (maxX < minX || maxY < minY) return null;
+        if (minX == 0 && minY == 0 && maxX == w - 1 && maxY == h - 1) return null;
+
+        var cropW = maxX - minX + 1;
+        var cropH = maxY - minY + 1;
+        var info = new SkiaSharp.SKImageInfo(cropW, cropH, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul);
+        var cropped = new SkiaSharp.SKBitmap(info);
+        using (var canvas = new SkiaSharp.SKCanvas(cropped))
+        {
+            canvas.Clear(SkiaSharp.SKColors.Transparent);
+            canvas.DrawBitmap(bitmap,
+                new SkiaSharp.SKRect(minX, minY, maxX + 1, maxY + 1),
+                new SkiaSharp.SKRect(0, 0, cropW, cropH));
+        }
+        return cropped;
+    }
+
     /// <summary>A logo on screen: the file, its ink ("rrggbb"), whether it may be drawn in
-    /// another ink, and the service it came from (null for Apple Music).</summary>
-    private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit);
+    /// another ink, the service it came from (null for Apple Music), and whether the cache entry
+    /// should be dropped first (e.g. replaced or trimmed in place).</summary>
+    private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit, bool Invalidate = false);
 
     private void ShowLogo(ShownLogo? logo, bool invalidate = false)
     {
@@ -201,7 +281,7 @@ public partial class ArtistDetailViewModel
                 if (ct.IsCancellationRequested) return;
                 if (logo != null)
                 {
-                    ShowLogo(logo);
+                    ShowLogo(logo, invalidate: logo.Invalidate);
                     return;
                 }
             }
@@ -234,12 +314,12 @@ public partial class ArtistDetailViewModel
     {
         var art = await ThirdPartyArtAsync(provider, ct);
         if (art?.LogoPath is not { } path) return null;
-        var ink = await Task.Run(() => LogoInk(path), ct);
-        return new ShownLogo(path, ink, provider != ArtistArtProvider.TheAudioDb, ServiceName(provider));
+        var (trimmed, ink) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path)), ct);
+        return new ShownLogo(path, ink, provider != ArtistArtProvider.TheAudioDb, ServiceName(provider), Invalidate: trimmed);
     }
 
     /// <summary>The service's art for this artist: the cache, else a lookup (by the MusicBrainz id
-    /// the user picked or the songs' tags carry, else by name). Off the UI thread.</summary>
+    /// the user picked, the songs' tags, or cached artist info, else by name). Off the UI thread.</summary>
     private async Task<ArtistArt?> ThirdPartyArtAsync(ArtistArtProvider provider, CancellationToken ct)
     {
         if (ArtistArtServiceProvider() is not { } service) return null;
@@ -251,7 +331,11 @@ public partial class ArtistDetailViewModel
         {
             string? mbid = null;
             if (!service.IsAnswered(provider, name) && service.IsEnabled(provider))
-                mbid = info?.GetPinnedMusicBrainzId(artistId) ?? ArtistTagIds.MusicBrainzArtistId(songs, name);
+                mbid = info?.GetPinnedMusicBrainzId(artistId)
+                    ?? ArtistTagIds.MusicBrainzArtistId(songs, name)
+                    ?? (info?.TryGetCached(artistId) is { MusicBrainzId.Length: > 0 } cachedInfo
+                        && ArtistLogoService.NameKey(cachedInfo.Name) == ArtistLogoService.NameKey(name)
+                        ? cachedInfo.MusicBrainzId : null);
             return await service.GetAsync(provider, name, mbid, ct);
         }, ct);
     }

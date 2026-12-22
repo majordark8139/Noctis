@@ -812,7 +812,6 @@
                         <!-- LineHeight over Inter's natural box (1.21em), else descenders (g, y, p) clip.
                              The facts (from, born, genre) are in the About pop-up (ⓘ). -->
                         <TextBlock x:Name="HeroName"
-                                   ToolTip.Tip="{Binding HeroArtCredit}"
                                    Text="{Binding ArtistName}"
                                    FontSize="54"
                                    FontWeight="Bold"
@@ -843,7 +842,6 @@
                                               Margin="0,8,0,4"
                                               RenderOptions.BitmapInterpolationMode="HighQuality"
                                               AutomationProperties.Name="{Binding ArtistName}"
-                                              ToolTip.Tip="{Binding HeroArtCredit}"
                                               IsVisible="{Binding HasArtistLogo}" />
                             <Image x:Name="HeroLogoTinted"
                                    Stretch="Uniform"

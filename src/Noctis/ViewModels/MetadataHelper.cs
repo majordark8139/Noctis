@@ -405,7 +405,8 @@ public static class MetadataHelper
                 () => services.GetService<MainWindowViewModel>()?.Settings.ArtistArtKeys() ?? new ArtistLogoKeys(),
                 name => library?.Tracks.Where(t => string.Equals(t.Artist, name, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(t.AlbumArtist, name, StringComparison.OrdinalIgnoreCase)).Select(t => t.Title)
-                    ?? Enumerable.Empty<string>());
+                    ?? Enumerable.Empty<string>(),
+                prepareLogo: ArtistDetailViewModel.TrimTransparentMargins);
         }
     }
 

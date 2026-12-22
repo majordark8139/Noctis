@@ -66,6 +66,7 @@ public sealed class ArtistArtService
     private readonly string _directory;
     private readonly Func<ArtistLogoKeys> _keys;
     private readonly Func<string, IEnumerable<string>>? _libraryTitles;
+    private readonly Func<byte[], byte[]?>? _prepareLogo;
     private readonly TimeSpan _timeout, _retryAfter, _musicBrainzSpacing;
     private readonly Func<DateTime> _utcNow;
     private readonly SemaphoreSlim _lookupGate = new(1, 1);
@@ -76,12 +77,14 @@ public sealed class ArtistArtService
     /// <param name="libraryTitles">The library's song titles for a name, to tell namesakes apart.</param>
     public ArtistArtService(HttpClient http, string directory, Func<ArtistLogoKeys> keys,
         Func<string, IEnumerable<string>>? libraryTitles = null, TimeSpan? timeout = null, TimeSpan? retryAfter = null,
-        TimeSpan? musicBrainzSpacing = null, Func<DateTime>? utcNow = null)
+        TimeSpan? musicBrainzSpacing = null, Func<DateTime>? utcNow = null,
+        Func<byte[], byte[]?>? prepareLogo = null)
     {
         _http = http;
         _directory = directory;
         _keys = keys;
         _libraryTitles = libraryTitles;
+        _prepareLogo = prepareLogo;
         _timeout = timeout ?? ArtistLogoService.DefaultTimeout;
         _retryAfter = retryAfter ?? DefaultRetryAfter;
         _musicBrainzSpacing = musicBrainzSpacing ?? ArtistLogoService.MusicBrainzSpacing;
@@ -324,6 +327,18 @@ public sealed class ArtistArtService
             }
             var png = ArtistLogoService.IsPng(bytes);
             if (pngOnly ? !png : !(png || IsJpeg(bytes))) continue;
+            if (pngOnly && _prepareLogo != null)
+            {
+                try
+                {
+                    if (_prepareLogo(bytes) is { } prepared && ArtistLogoService.IsPng(prepared))
+                        bytes = prepared;
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.Write("Artist", $"Preparing an artist logo failed: {ex.Message}");
+                }
+            }
             var target = path ?? WidePath(provider, key!, png);
             await SaveAsync(target, bytes).ConfigureAwait(false);
             if (path == null) TryDelete(WidePath(provider, key!, !png)); // the other kind, from an older answer
@@ -405,22 +420,31 @@ public sealed class ArtistArtService
 
     private async Task<string?> MusicBrainzGetAsync(string url, CancellationToken ct)
     {
+        const int maxAttempts = 2;
         await MusicBrainzGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var wait = _lastMusicBrainzCall + _musicBrainzSpacing - DateTime.UtcNow;
-            if (wait > TimeSpan.Zero) await Task.Delay(wait, ct).ConfigureAwait(false);
-            _lastMusicBrainzCall = DateTime.UtcNow;
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.UserAgent.ParseAdd(UserAgent);
-            request.Headers.Accept.ParseAdd("application/json");
-            using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
-                DebugLog.Write("Artist", $"MusicBrainz answered {(int)response.StatusCode} for an artist art lookup");
+                var wait = _lastMusicBrainzCall + _musicBrainzSpacing - DateTime.UtcNow;
+                if (wait > TimeSpan.Zero) await Task.Delay(wait, ct).ConfigureAwait(false);
+                _lastMusicBrainzCall = DateTime.UtcNow;
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.UserAgent.ParseAdd(UserAgent);
+                request.Headers.Accept.ParseAdd("application/json");
+                using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                    return await HttpSafety.ReadStringBoundedAsync(response.Content, ct: ct).ConfigureAwait(false);
+                var status = (int)response.StatusCode;
+                DebugLog.Write("Artist", $"MusicBrainz answered {status} for an artist art lookup (attempt {attempt + 1}/{maxAttempts})");
+                if ((status == 503 || status == 429) && attempt + 1 < maxAttempts)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                    continue;
+                }
                 return null;
             }
-            return await HttpSafety.ReadStringBoundedAsync(response.Content, ct: ct).ConfigureAwait(false);
+            return null;
         }
         catch (HttpRequestException)
         {
