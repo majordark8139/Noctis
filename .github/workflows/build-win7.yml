@@ -75,8 +75,8 @@ jobs:
       - name: Archive Windows 7 release package
         shell: pwsh
         run: |
-          $ver = ([xml](Get-Content src/Noctis/Noctis.csproj)).Project.PropertyGroup.Version
-          Write-Host "Packaging version $ver"
+          $ver = (([xml](Get-Content src/Noctis/Noctis.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          Write-Host "Packaging version '$ver'"
           Compress-Archive -Path ./dist/noctis-win7/* -DestinationPath ./Noctis-v$ver-Win7-x64.zip -Force
           $zipHash = (Get-FileHash -Algorithm SHA256 ./Noctis-v$ver-Win7-x64.zip).Hash.ToLowerInvariant()
           "$zipHash  Noctis-v$ver-Win7-x64.zip`n" | Out-File -FilePath ./SHA256SUMS -Encoding ascii
@@ -99,4 +99,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ver = $env:APP_VERSION
-          gh release upload "v$ver" "./Noctis-v$ver-Win7-x64.zip" "./SHA256SUMS" --clobber
+          gh release view "v$ver" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "v$ver" "./Noctis-v$ver-Win7-x64.zip" "./SHA256SUMS" --clobber
+          } elseif (Test-Path "docs/releases/v$ver.md") {
+            gh release create "v$ver" "./Noctis-v$ver-Win7-x64.zip" "./SHA256SUMS" --target $env:GITHUB_SHA --title "Noctis v$ver — Windows 7 SP1 & Bit-Perfect Lossless Edition" --notes-file "docs/releases/v$ver.md"
+          } else {
+            gh release create "v$ver" "./Noctis-v$ver-Win7-x64.zip" "./SHA256SUMS" --target $env:GITHUB_SHA --title "Noctis v$ver" --generate-notes
+          }
