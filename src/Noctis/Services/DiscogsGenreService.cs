@@ -45,6 +45,12 @@ public sealed class DiscogsBusyException : Exception
     public DiscogsBusyException() : base("Discogs is busy") { }
 }
 
+/// <summary>Discogs refused the request (HTTP 401): /database/search requires a personal access token.</summary>
+public sealed class DiscogsAuthException : Exception
+{
+    public DiscogsAuthException() : base("Discogs requires a personal access token") { }
+}
+
 /// <summary>
 /// GitHub #267 "Discogs Genre Support": the styles (or genres) of an album's Discogs master
 /// release, for tagging many albums' genres at once. One search request per album (Discogs'
@@ -69,6 +75,7 @@ public sealed class DiscogsGenreService
     private readonly PoliteGate _gate;
     private readonly Func<DateTime> _now;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly Func<string?>? _tokenProvider;
     private readonly LruCache<string, IReadOnlyList<DiscogsResult>> _cache = new(500, TimeSpan.FromHours(6), StringComparer.Ordinal);
     private DateTime _windowResetsAt = DateTime.MinValue;
     private readonly object _lock = new();
@@ -80,17 +87,28 @@ public sealed class DiscogsGenreService
     internal static readonly TimeSpan WindowWait = TimeSpan.FromSeconds(60);
 
     public DiscogsGenreService(HttpClient http, TimeSpan? interval = null,
-        Func<DateTime>? clock = null, Func<TimeSpan, CancellationToken, Task>? delay = null)
+        Func<DateTime>? clock = null, Func<TimeSpan, CancellationToken, Task>? delay = null,
+        Func<string?>? tokenProvider = null)
     {
         _http = http;
         _now = clock ?? (() => DateTime.UtcNow);
         _delay = delay ?? Task.Delay;
+        _tokenProvider = tokenProvider;
         var spacing = interval ?? DefaultInterval;
         _gate = new PoliteGate(spacing, clock, delay)
         {
             MaxInterval = spacing > TimeSpan.FromSeconds(6) ? spacing : TimeSpan.FromSeconds(6),
         };
     }
+
+    private string ReadToken()
+    {
+        try { return _tokenProvider?.Invoke()?.Trim() ?? string.Empty; }
+        catch { return string.Empty; }
+    }
+
+    /// <summary>Whether a Discogs personal access token is configured.</summary>
+    public bool HasToken => ReadToken().Length > 0;
 
     /// <summary>A new run: a source left alone by the last one is asked again.</summary>
     public void BeginRun() => _gate.Reset();
@@ -136,8 +154,17 @@ public sealed class DiscogsGenreService
             // Discogs requires a descriptive User-Agent.
             req.Headers.UserAgent.ParseAdd(ProviderHttp.UserAgent);
             req.Headers.Accept.ParseAdd("application/json");
+            var token = ReadToken();
+            if (token.Length > 0)
+                req.Headers.TryAddWithoutValidation("Authorization", $"Discogs token={token}");
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             NoteRateLimit(resp);
+
+            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                DebugLog.Write(LogSource, "unauthorized (HTTP 401): Discogs requires a personal access token");
+                throw new DiscogsAuthException();
+            }
 
             if (resp.StatusCode == HttpStatusCode.TooManyRequests || resp.StatusCode == HttpStatusCode.ServiceUnavailable)
             {

@@ -370,7 +370,9 @@ public partial class MiniPlayerWindow : Window
         Opened += (_, _) =>
         {
             LogTransparency("opened");
+            UpdateWin7TransparencySurface();
             ApplyGrantedTransparency(ActualTransparencyLevel);
+            ApplyFrostRegion();
         };
         PropertyChanged += (_, e) =>
         {
@@ -1764,6 +1766,20 @@ public partial class MiniPlayerWindow : Window
     private static readonly WindowTransparencyLevel[] ClearLevels = { WindowTransparencyLevel.Transparent };
 
     private bool _frosted;
+    private bool? _appliedWin7Blur;
+
+    /// <summary>On Windows 7 with RedirectionSurface, Avalonia reports ActualTransparencyLevel = None
+    /// even when DWM Aero is on, so MiniPlayerWindow painted OpaqueFallbackBrush (#141418). When
+    /// frosted mode and DWM composition are active, use native DwmEnableBlurBehindWindow instead.</summary>
+    private bool UseWin7AeroBlur =>
+        Win7AeroGlassBridge.IsWindows7OrLower && _frosted && !_forcedOpaque
+        && Win7AeroGlassBridge.IsDwmCompositionEnabled();
+
+    private void UpdateWin7TransparencySurface()
+    {
+        if (!Win7AeroGlassBridge.IsWindows7OrLower || _forcedOpaque) return;
+        TransparencyBackgroundFallback = UseWin7AeroBlur ? Brushes.Transparent : OpaqueFallbackBrush;
+    }
 
     /// <summary>Whether to ask for the OS blur: Windows, the setting on, and Windows'
     /// Transparency effects on. With those off DWM paints the blur-behind as a solid colour
@@ -1780,7 +1796,7 @@ public partial class MiniPlayerWindow : Window
     internal void ApplyGrantedTransparency(WindowTransparencyLevel actual)
     {
         if (_forcedOpaque) return;
-        var opaque = actual == WindowTransparencyLevel.None;
+        var opaque = actual == WindowTransparencyLevel.None && !UseWin7AeroBlur;
         if (opaque == _squareCard) return;
         SetSquareCard(opaque);
     }
@@ -1829,6 +1845,8 @@ public partial class MiniPlayerWindow : Window
         TransparencyLevelHint = TransparencyLevels(frosted);
         if (frosted == _frosted) return;
         _frosted = frosted;
+        UpdateWin7TransparencySurface();
+        ApplyGrantedTransparency(ActualTransparencyLevel);
         UpdateFrostShadows();
         if (frosted) LayoutUpdated += OnFrostLayoutUpdated;
         else LayoutUpdated -= OnFrostLayoutUpdated;
@@ -1892,6 +1910,15 @@ public partial class MiniPlayerWindow : Window
     {
         if (!OperatingSystem.IsWindows()) return;
         if (TryGetPlatformHandle() is not { HandleDescriptor: "HWND" } handle) return;
+        if (Win7AeroGlassBridge.IsWindows7OrLower)
+        {
+            var wantBlur = UseWin7AeroBlur;
+            if (_appliedWin7Blur != wantBlur)
+            {
+                _appliedWin7Blur = wantBlur;
+                Win7AeroGlassBridge.SetBlurBehind(handle.Handle, wantBlur);
+            }
+        }
         if (!_frosted)
         {
             Win32Region.Set(handle.Handle, null);

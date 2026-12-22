@@ -1010,6 +1010,18 @@
                                                 <ctrl:LineIcon Classes="mv2-icon" Data="{StaticResource MenuLineAlbum}"/>
                                             </MenuItem.Icon>
                                         </MenuItem>
+                                        <!-- User-picked artist logo: stored separately so online refreshes never replace it. -->
+                                        <MenuItem Header="{loc:T ArtistDetail.ChooseLogoFromFile}" Click="OnChangeLogoClick">
+                                            <MenuItem.Icon>
+                                                <ctrl:LineIcon Classes="mv2-icon" Data="{StaticResource MenuLineImage}"/>
+                                            </MenuItem.Icon>
+                                        </MenuItem>
+                                        <MenuItem Header="{loc:T ArtistDetail.RemoveCustomLogo}" Click="OnRemoveCustomLogoClick"
+                                                  IsVisible="{Binding HasCustomArtistLogo}">
+                                            <MenuItem.Icon>
+                                                <ctrl:LineIcon Classes="mv2-icon" Data="{StaticResource MenuLineClose}"/>
+                                            </MenuItem.Icon>
+                                        </MenuItem>
                                         <!-- Settings › Artwork › Artist videos: one click for a wrong (or unwanted)
                                              video; it is not fetched again for this artist. -->
                                         <MenuItem Header="{loc:T ArtistDetail.RemoveArtistVideo}"

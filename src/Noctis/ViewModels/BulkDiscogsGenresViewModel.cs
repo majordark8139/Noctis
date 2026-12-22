@@ -20,6 +20,7 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
     private readonly ILibraryService? _library;
     private readonly bool _isLibraryRun;
     private readonly Action<DiscogsGenreOptions>? _savePrefs;
+    private readonly Action<string>? _saveToken;
     private readonly Action<string> _openUrl;
     private readonly bool _loading;
     private CancellationTokenSource? _cts;
@@ -44,6 +45,8 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
     [ObservableProperty] private int _maxIndex;
     [ObservableProperty] private bool _useRelease;
     [ObservableProperty] private bool _addToExisting;
+    [ObservableProperty] private string _apiToken = string.Empty;
+    [ObservableProperty] private bool _needsToken;
 
     [ObservableProperty] private bool _isRunning;
     [ObservableProperty] private bool _isApplying;
@@ -67,13 +70,16 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
         bool isLibraryRun = false,
         DiscogsGenreOptions? prefs = null,
         Action<DiscogsGenreOptions>? savePrefs = null,
-        Action<string>? openUrl = null)
+        Action<string>? openUrl = null,
+        string? token = null,
+        Action<string>? saveToken = null)
     {
         _service = service;
         _metadata = metadata;
         _library = library;
         _isLibraryRun = isLibraryRun;
         _savePrefs = savePrefs;
+        _saveToken = saveToken;
         _openUrl = openUrl ?? (url => Helpers.PlatformHelper.OpenUrl(url));
 
         _loading = true;
@@ -82,6 +88,8 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
         MaxIndex = Math.Clamp(p.MaxGenres, 0, MaxOptions.Count - 1);
         UseRelease = p.UseRelease;
         AddToExisting = p.AddToExisting;
+        ApiToken = token ?? string.Empty;
+        NeedsToken = string.IsNullOrWhiteSpace(ApiToken) && !_service.HasToken;
         _loading = false;
 
         var n = albums.Count;
@@ -127,6 +135,12 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
     partial void OnMaxIndexChanged(int value) => OptionsChanged();
     partial void OnAddToExistingChanged(bool value) => OptionsChanged();
 
+    partial void OnApiTokenChanged(string value)
+    {
+        if (_loading) return;
+        _saveToken?.Invoke((value ?? string.Empty).Trim());
+    }
+
     partial void OnUseReleaseChanged(bool value)
     {
         if (_loading) return;
@@ -158,6 +172,7 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
         var todo = Rows.Where(r => r.NeedsLookup).ToList();
         var done = 0;
         var busy = false;
+        var authFailed = false;
         Progress = 0;
         StatusMessage = L("BulkLyrics.LookingUpProgress", 0, todo.Count);
         try
@@ -169,12 +184,20 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
                 try
                 {
                     var match = await _service.FindAsync(row.Query, UseRelease, ct);
+                    NeedsToken = false;
                     row.SetMatch(match, Options);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     row.Reset();
                     throw;
+                }
+                catch (DiscogsAuthException)
+                {
+                    row.Reset();
+                    NeedsToken = true;
+                    authFailed = true;
+                    break;
                 }
                 catch (DiscogsBusyException)
                 {
@@ -191,8 +214,15 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
                 Progress = todo.Count == 0 ? 1 : done / (double)todo.Count;
                 StatusMessage = L("BulkLyrics.LookingUpProgress", done, todo.Count);
             }
-            StatusMessage = busy ? L("DiscogsGenres.Busy") : Summary();
-            if (busy) ProblemMessage = StatusMessage;
+            if (authFailed)
+            {
+                StatusMessage = ProblemMessage = L("DiscogsGenres.TokenRequired");
+            }
+            else
+            {
+                StatusMessage = busy ? L("DiscogsGenres.Busy") : Summary();
+                if (busy) ProblemMessage = StatusMessage;
+            }
         }
         catch (OperationCanceledException)
         {
@@ -263,6 +293,9 @@ public partial class BulkDiscogsGenresViewModel : ViewModelBase
 
     [RelayCommand]
     private void OpenDiscogs() => _openUrl("https://www.discogs.com");
+
+    [RelayCommand]
+    private void OpenDiscogsTokens() => _openUrl("https://www.discogs.com/settings/developers");
 
     /// <summary>Close; while a selection run looks up it stops, a whole-library run keeps going hidden.</summary>
     [RelayCommand]

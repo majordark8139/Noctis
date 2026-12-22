@@ -122,6 +122,26 @@
                       Content="{loc:T DiscogsGenres.UseRelease}" />
             <CheckBox x:Name="AddBox" Classes="metadata-pill-checkbox" FontSize="12.5" IsChecked="{Binding AddToExisting}"
                       Content="{loc:T DiscogsGenres.AddToExisting}" />
+            <Border Classes="pill-well" CornerRadius="14" Padding="14,10" Margin="0,4,0,0"
+                    IsVisible="{Binding NeedsToken}">
+                <StackPanel Spacing="6">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0" Classes="dg-label" Text="{loc:T DiscogsGenres.TokenHint}"
+                                   TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0" />
+                        <Button Grid.Column="1" Classes="link" Padding="0" Background="Transparent" BorderThickness="0"
+                                Cursor="Hand" VerticalAlignment="Center" Command="{Binding OpenDiscogsTokensCommand}">
+                            <TextBlock Text="{loc:T DiscogsGenres.GetToken}" FontSize="12" TextDecorations="Underline"
+                                       Foreground="{DynamicResource AccentColorBrush}" />
+                        </Button>
+                    </Grid>
+                    <TextBox x:Name="DiscogsTokenBox"
+                             Classes="pill-field"
+                             Text="{Binding ApiToken, Mode=TwoWay}"
+                             PasswordChar="•"
+                             Watermark="{loc:T DiscogsGenres.TokenPlaceholder}"
+                             AutomationProperties.Name="{loc:T DiscogsGenres.TokenPlaceholder}" />
+                </StackPanel>
+            </Border>
         </StackPanel>
 
         <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" Padding="28,8,28,8">

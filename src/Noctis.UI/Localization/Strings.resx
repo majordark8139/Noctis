@@ -1021,6 +1021,8 @@ Deezer and TIDAL: paste the link.</value></data>
   <data name="ArtistDetail.ShowAllReleases" xml:space="preserve"><value>Show All Releases</value><comment>Artist page ⋯ menu in ArtistDetailView.axaml: the Overview shows every release</comment></data>
   <data name="ArtistDetail.ShowFewerReleases" xml:space="preserve"><value>Show Fewer Releases</value><comment>Artist page ⋯ menu in ArtistDetailView.axaml: back to one row of each kind</comment></data>
   <data name="ArtistDetail.ChoosePictureFromFile" xml:space="preserve"><value>Choose Picture from File</value><comment>Header in ArtistDetailView.axaml</comment></data>
+  <data name="ArtistDetail.ChooseLogoFromFile" xml:space="preserve"><value>Choose Logo from File</value><comment>Header in ArtistDetailView.axaml</comment></data>
+  <data name="ArtistDetail.RemoveCustomLogo" xml:space="preserve"><value>Remove Custom Logo</value><comment>Header in ArtistDetailView.axaml</comment></data>
   <data name="ArtistDetail.FindPictureOnline" xml:space="preserve"><value>Find Picture Online</value><comment>Header in ArtistDetailView.axaml</comment></data>
   <data name="ArtistDetail.UseAlbumCover" xml:space="preserve"><value>Use Album Cover</value><comment>Header in ArtistDetailView.axaml: use one of the artist's album covers as the artist picture</comment></data>
   <data name="ArtistDetail.RemovePicture" xml:space="preserve"><value>Remove Picture</value><comment>Header in ArtistDetailView.axaml</comment></data>
@@ -4579,6 +4581,7 @@ Create a playlist named "{0}" with these tracks?</value><comment>Drag-and-drop i
   <data name="Picker.ChooseProgram" xml:space="preserve"><value>Choose a program</value><comment>File picker dialog title</comment></data>
   <data name="Picker.SelectMusicFolder" xml:space="preserve"><value>Select Music Folder</value><comment>File picker dialog title</comment></data>
   <data name="Picker.SelectArtistPicture" xml:space="preserve"><value>Select Artist Picture</value><comment>File picker dialog title</comment></data>
+  <data name="Picker.SelectArtistLogo" xml:space="preserve"><value>Select Artist Logo</value><comment>File picker dialog title</comment></data>
   <data name="Picker.ChooseProfilePicture" xml:space="preserve"><value>Choose Profile Picture</value><comment>File picker dialog title</comment></data>
   <data name="Picker.AllFiles" xml:space="preserve"><value>All files</value><comment>File picker file type name</comment></data>
   <data name="Picker.Audio" xml:space="preserve"><value>Audio</value><comment>File picker file type name</comment></data>
@@ -5016,6 +5019,10 @@ Create a playlist named "{0}" with these tracks?</value><comment>Drag-and-drop i
   <data name="DiscogsGenres.SumFound" xml:space="preserve"><value>{0:N0} found</value></data>
   <data name="DiscogsGenres.SumNotFound" xml:space="preserve"><value>{0:N0} not found</value></data>
   <data name="DiscogsGenres.Busy" xml:space="preserve"><value>Discogs is busy right now. Try again in a few minutes.</value></data>
+  <data name="DiscogsGenres.TokenRequired" xml:space="preserve"><value>Discogs requires a free personal access token to search. Paste it above and press Find again.</value></data>
+  <data name="DiscogsGenres.TokenHint" xml:space="preserve"><value>Discogs requires a free personal access token to search albums.</value></data>
+  <data name="DiscogsGenres.TokenPlaceholder" xml:space="preserve"><value>Paste Discogs personal access token</value></data>
+  <data name="DiscogsGenres.GetToken" xml:space="preserve"><value>Get free token</value></data>
   <data name="DiscogsGenres.Saving" xml:space="preserve"><value>Saving genres…</value></data>
   <data name="DiscogsGenres.Saved" xml:space="preserve"><value>Genres saved · albums: {0:N0}</value></data>
   <data name="DiscogsGenres.SavedSomeFailed" xml:space="preserve"><value>Albums saved: {0:N0} · songs that couldn't be saved: {1:N0}</value></data>

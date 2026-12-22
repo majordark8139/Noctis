@@ -61,19 +61,32 @@ public partial class ArtistDetailViewModel
 
     // ── The logo ──
 
+    /// <summary>Whether the user has pinned a custom logo file for this artist.</summary>
+    [ObservableProperty] private bool _hasCustomArtistLogo;
+
     /// <summary>
-    /// Shows the logo: Apple Music's cached one at once when it is the first source, else each
-    /// source in order once <paramref name="after"/> (the video lookup, which records Apple's
-    /// page) is done; the first that has one wins. Apple Music's needs the artist matched: the
-    /// header lookup does that when no video lookup ran. No page is read again for it.
+    /// Shows the logo: a user-picked custom logo first (never overwritten by online sources),
+    /// else Apple Music's cached one at once when it is the first source, else each source in
+    /// order once <paramref name="after"/> (the video lookup, which records Apple's page) is done;
+    /// the first that has one wins. Apple Music's needs the artist matched: the header lookup does
+    /// that when no video lookup ran. No page is read again for it.
     /// </summary>
     private void StartArtistLogo(Task after)
     {
         _artistLogoCts?.Cancel();
         _artistLogoCts = null;
+        var service = ArtistArtServiceProvider();
+        if (ArtistName.Length > 0 && service?.CustomLogo(ArtistName) is { } customPath)
+        {
+            HasCustomArtistLogo = true;
+            var customCts = new CancellationTokenSource();
+            _artistLogoCts = customCts;
+            ArtistLogoTask = ShowCustomLogoAsync(customPath, customCts.Token);
+            return;
+        }
+        HasCustomArtistLogo = false;
         // Only the sources that can be asked here (no Apple fetcher or art service: nothing).
         var fetcher = ArtistVideoFetcherProvider();
-        var service = ArtistArtServiceProvider();
         var order = ArtistArtOrder().Where(s => s == ArtistArtSources.Apple ? fetcher != null : service != null).ToList();
         if (ArtistName.Length == 0 || order.Count == 0)
         {
@@ -92,12 +105,79 @@ public partial class ArtistDetailViewModel
         ArtistLogoTask = FetchArtistLogoAsync(order, after, cts.Token);
     }
 
+    private async Task ShowCustomLogoAsync(string path, CancellationToken ct)
+    {
+        try
+        {
+            var ink = await Task.Run(() => LogoInk(path), ct);
+            if (ct.IsCancellationRequested) return;
+            ShowLogo(new ShownLogo(path, ink, true, null));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Artist", $"Loading custom artist logo failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Saves a user-picked image file as this artist's permanent custom logo.</summary>
+    public async Task ChangeLogoAsync(byte[] imageData)
+    {
+        if (imageData.Length == 0 || ArtistName.Length == 0) return;
+        if (ArtistArtServiceProvider() is not { } service) return;
+        var pngBytes = await Task.Run(() => ToPngBytes(imageData));
+        if (pngBytes == null) return;
+        var path = await service.SetCustomLogoAsync(ArtistName, pngBytes);
+        if (string.IsNullOrEmpty(path)) return;
+        _artistLogoCts?.Cancel();
+        _artistLogoCts = null;
+        var ink = await Task.Run(() => LogoInk(path));
+        HasCustomArtistLogo = true;
+        ShowLogo(new ShownLogo(path, ink, true, null), invalidate: true);
+    }
+
+    /// <summary>Removes the user-picked custom logo and lets the automatic sources take over again.</summary>
+    public void RemoveCustomLogo()
+    {
+        if (ArtistArtServiceProvider() is not { } service || ArtistName.Length == 0) return;
+        service.RemoveCustomLogo(ArtistName);
+        HasCustomArtistLogo = false;
+        if (!string.IsNullOrEmpty(ArtistLogoPath)) ArtworkCache.Invalidate(ArtistLogoPath);
+        ArtistLogoPath = null;
+        StartArtistLogo(HasArtistVideo ? Task.CompletedTask : ArtistVideoTask);
+    }
+
+    /// <summary>Validates an image file and converts non-PNG formats to PNG; valid PNG bytes are kept as-is.</summary>
+    internal static byte[]? ToPngBytes(byte[] data)
+    {
+        if (data.Length == 0) return null;
+        try
+        {
+            using var bitmap = SkiaSharp.SKBitmap.Decode(data);
+            if (bitmap == null || bitmap.Width == 0 || bitmap.Height == 0) return null;
+            if (ArtistLogoService.IsPng(data)) return data;
+            using var encoded = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            return encoded?.ToArray();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("Artist", $"Preparing custom artist logo failed: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
     /// <summary>A logo on screen: the file, its ink ("rrggbb"), whether it may be drawn in
     /// another ink, and the service it came from (null for Apple Music).</summary>
     private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit);
 
-    private void ShowLogo(ShownLogo? logo)
+    private void ShowLogo(ShownLogo? logo, bool invalidate = false)
     {
+        if (invalidate)
+        {
+            if (!string.IsNullOrEmpty(ArtistLogoPath)) ArtworkCache.Invalidate(ArtistLogoPath);
+            if (!string.IsNullOrEmpty(logo?.Path)) ArtworkCache.Invalidate(logo.Path);
+            ArtistLogoPath = null;
+        }
         _artistLogoMayRecolour = logo?.MayRecolour ?? true;
         _logoCredit = logo?.Credit;
         ArtistLogoColor = logo?.Color;

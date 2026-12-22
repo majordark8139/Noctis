@@ -599,7 +599,9 @@ internal class Program
             Path.Combine(AppPaths.DataRoot, "artwork", "wishlist")));
         services.AddSingleton<ITunesArtworkService>();
         // GitHub #267: one Discogs client for the app, so every genre lookup shares its pacing.
-        services.AddSingleton(sp => new DiscogsGenreService(sp.GetRequiredService<HttpClient>()));
+        services.AddSingleton(sp => new DiscogsGenreService(
+            sp.GetRequiredService<HttpClient>(),
+            tokenProvider: () => App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings().DiscogsToken));
         services.AddSingleton<UpdateService>();
         services.AddSingleton<ShortcutService>();
         services.AddSingleton<ILrcLibService, LrcLibService>();

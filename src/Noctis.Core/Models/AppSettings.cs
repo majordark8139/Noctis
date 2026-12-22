@@ -1940,6 +1940,8 @@ public class AppSettings : IJsonOnDeserializing, IJsonOnDeserialized
     public int DiscogsMaxGenres { get; set; }
     public bool DiscogsUseRelease { get; set; }
     public bool DiscogsAddToExisting { get; set; }
+    /// <summary>Personal access token for Discogs' /database/search endpoint (required for HTTP 401 fix).</summary>
+    public string DiscogsToken { get; set; } = string.Empty;
 
     /// <summary>GitHub #219: every song without synced lyrics is looked up gradually in the background
     /// (and new songs as they arrive); misses are asked again after a month. Off by default.</summary>

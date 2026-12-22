@@ -23,8 +23,24 @@ public static class Win7AeroGlassBridge
         public int cyBottomHeight;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DWM_BLURBEHIND
+    {
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fEnable;
+        public IntPtr hRgnBlur;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fTransitionOnMaximized;
+    }
+
+    private const uint DWM_BB_ENABLE = 0x00000001;
+
     [DllImport("dwmapi.dll")]
     public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmEnableBlurBehindWindow(IntPtr hWnd, ref DWM_BLURBEHIND pBlurBehind);
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmIsCompositionEnabled(out bool pfEnabled);
@@ -40,6 +56,45 @@ public static class Win7AeroGlassBridge
     /// </summary>
     public static bool IsWindows7OrLower =>
         OperatingSystem.IsWindows() && Environment.OSVersion.Version.Major < 10;
+
+    /// <summary>True when Windows DWM (Aero) composition is active.</summary>
+    public static bool IsDwmCompositionEnabled()
+    {
+        if (!IsWindows7OrLower) return false;
+        try
+        {
+            return DwmIsCompositionEnabled(out var enabled) == 0 && enabled;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Enables or disables native Windows 7 Aero blur-behind on a window (used by the floating
+    /// mini player when Avalonia's RedirectionSurface reports ActualTransparencyLevel = None).
+    /// Pair with a transparent window background, transparent fallback, and SetWindowRgn clipping.
+    /// </summary>
+    public static void SetBlurBehind(IntPtr hwnd, bool enable)
+    {
+        if (!IsWindows7OrLower || hwnd == IntPtr.Zero) return;
+        try
+        {
+            var bb = new DWM_BLURBEHIND
+            {
+                dwFlags = DWM_BB_ENABLE,
+                fEnable = enable,
+                hRgnBlur = IntPtr.Zero,
+                fTransitionOnMaximized = false,
+            };
+            DwmEnableBlurBehindWindow(hwnd, ref bb);
+        }
+        catch (Exception ex)
+        {
+            DebugLogger.Warn(DebugLogger.Category.UI, "Win7AeroGlassBridge", ex.Message);
+        }
+    }
 
     /// <summary>
     /// Applies Windows 7 DWM window chrome integration and ensures solid background surfaces.

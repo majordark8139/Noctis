@@ -1037,6 +1037,51 @@ public partial class ArtistDetailView : UserControl
             vm.RemovePicture();
     }
 
+    private async void OnChangeLogoClick(object? sender, RoutedEventArgs e)
+    {
+        // async void: an escaped exception would crash the app.
+        try
+        {
+            if (DataContext is not ArtistDetailViewModel vm) return;
+            var topLevel = TopLevel.GetTopLevel(this);
+            if (topLevel == null) return;
+
+            var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = Noctis.Localization.Loc.T("Picker.SelectArtistLogo"),
+                AllowMultiple = false,
+                FileTypeFilter = new[]
+                {
+                    new FilePickerFileType(Noctis.Localization.Loc.T("Picker.Images"))
+                    {
+                        Patterns = new[] { "*.png", "*.webp", "*.jpg", "*.jpeg", "*.bmp", "*.gif" }
+                    }
+                }
+            });
+            if (files.Count == 0) return;
+
+            byte[] data;
+            await using (var stream = await files[0].OpenReadAsync())
+            using (var ms = new MemoryStream())
+            {
+                await stream.CopyToAsync(ms);
+                data = ms.ToArray();
+            }
+            if (data.Length == 0) return;
+            await vm.ChangeLogoAsync(data);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[ArtistDetailView] Change logo failed: {ex.Message}");
+        }
+    }
+
+    private void OnRemoveCustomLogoClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is ArtistDetailViewModel vm)
+            vm.RemoveCustomLogo();
+    }
+
     /// <summary>GitHub #141: Search Artist Info — the Deezer account picker.</summary>
     private async void OnSearchArtistInfoClick(object? sender, RoutedEventArgs e)
     {

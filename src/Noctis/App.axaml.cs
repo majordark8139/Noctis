@@ -50,9 +50,20 @@ public partial class App : Application
             {
                 var isMiniPlayerMenu = string.Equals(popup.Name, "MorePopup", StringComparison.Ordinal) ||
                                        (popup.Child is Border b && string.Equals(b.Name, "MenuCard", StringComparison.Ordinal));
+                if (isMiniPlayerMenu)
+                {
+                    popup.ShouldUseOverlayLayer = false;
+                    return;
+                }
                 var anchor = popup.PlacementTarget as Visual ?? popup.Parent as Visual ?? popup;
-                var hasOverlayLayer = !isMiniPlayerMenu && anchor != null && OverlayLayer.GetOverlayLayer(anchor) != null;
-                popup.ShouldUseOverlayLayer = hasOverlayLayer;
+                // Wait until the anchor is attached to a TopLevel before deciding: while detached
+                // (template init, cached view construction, closed menus), OverlayLayer.GetOverlayLayer
+                // returns null, and writing false as a LocalValue overrides Styles.axaml / XAML
+                // ShouldUseOverlayLayer="True" and blocks GlassMenus.SetForcedOverlay — forcing a
+                // native PopupRoot (with Win7 white square corners) on the FIRST open.
+                if (anchor is null || TopLevel.GetTopLevel(anchor) is null)
+                    return;
+                popup.ShouldUseOverlayLayer = OverlayLayer.GetOverlayLayer(anchor) != null;
             }
 
             ToolTip.ToolTipOpeningEvent.AddClassHandler<Control>((control, e) =>

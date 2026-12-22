@@ -536,7 +536,22 @@ public static class MetadataHelper
             services.GetRequiredService<ILibraryService>(),
             isLibraryRun: library,
             prefs: DiscogsGenrePrefs(),
-            savePrefs: SaveDiscogsGenrePrefs);
+            savePrefs: SaveDiscogsGenrePrefs,
+            token: DiscogsToken(),
+            saveToken: SaveDiscogsToken);
+    }
+
+    private static string DiscogsToken() =>
+        App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings().DiscogsToken ?? string.Empty;
+
+    private static void SaveDiscogsToken(string token)
+    {
+        var trimmed = (token ?? string.Empty).Trim();
+        if (App.Services?.GetService<MainWindowViewModel>()?.Settings.GetSettings() is { } live) live.DiscogsToken = trimmed;
+        if (App.Services?.GetService<IPersistenceService>() is { } persistence)
+            _ = persistence.UpdateSettingsAsync(s => s.DiscogsToken = trimmed).ContinueWith(
+                t => DebugLog.Write(DiscogsGenreService.LogSource, "saving token failed: " + (t.Exception?.GetBaseException().Message ?? string.Empty)),
+                TaskContinuationOptions.OnlyOnFaulted);
     }
 
     /// <summary>GitHub #267: the dialog's options as last set.</summary>

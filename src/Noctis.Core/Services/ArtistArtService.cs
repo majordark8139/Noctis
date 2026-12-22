@@ -105,10 +105,47 @@ public sealed class ArtistArtService
 
     private static string Folder(ArtistArtProvider provider) => provider == ArtistArtProvider.Fanart ? "fanart" : "theaudiodb";
     private string Dir(ArtistArtProvider provider) => Path.Combine(_directory, Folder(provider));
+    private string CustomDir => Path.Combine(_directory, "custom");
+    internal string CustomLogoPath(string key) => Path.Combine(CustomDir, key + ".png");
     internal string LogoPath(ArtistArtProvider p, string key) => Path.Combine(Dir(p), key + ".logo.png");
     internal string WidePath(ArtistArtProvider p, string key, bool png) => Path.Combine(Dir(p), key + (png ? ".wide.png" : ".wide.jpg"));
     internal string RecordPath(ArtistArtProvider p, string key) => Path.Combine(Dir(p), key + ".json");
     private string MbidPath(string key) => Path.Combine(_directory, "mbid", key + ".txt");
+
+    /// <summary>The user-picked logo file for this artist, or null. Stored apart from fanart.tv and
+    /// TheAudioDB so automatic refreshes never overwrite or remove it.</summary>
+    public string? CustomLogo(string artistName)
+    {
+        if (!IsAskable(artistName)) return null;
+        var path = CustomLogoPath(ArtistLogoService.Key(artistName));
+        return File.Exists(path) ? path : null;
+    }
+
+    /// <summary>Saves a user-picked PNG logo for this artist, overriding Apple Music, fanart.tv,
+    /// and TheAudioDB until removed.</summary>
+    public async Task<string?> SetCustomLogoAsync(string artistName, byte[] pngBytes, CancellationToken ct = default)
+    {
+        if (!IsAskable(artistName) || !ArtistLogoService.IsPng(pngBytes)) return null;
+        ct.ThrowIfCancellationRequested();
+        var path = CustomLogoPath(ArtistLogoService.Key(artistName));
+        try
+        {
+            await SaveAsync(path, pngBytes).ConfigureAwait(false);
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DebugLog.Write("Artist", $"Saving custom artist logo failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Removes the user-picked logo so automatic sources take over again.</summary>
+    public void RemoveCustomLogo(string artistName)
+    {
+        if (!IsAskable(artistName)) return;
+        TryDelete(CustomLogoPath(ArtistLogoService.Key(artistName)));
+    }
 
     private static bool IsAskable(string? artistName) =>
         !string.IsNullOrWhiteSpace(artistName)
