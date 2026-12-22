@@ -406,8 +406,8 @@ public sealed class RecapVideo
             using var p = Process.Start(psi);
             if (p == null) return (-1, string.Empty);
             FfmpegEncoder.Lower(p);
-            var stdout = p.StandardOutput.ReadToEndAsync(CancellationToken.None);
-            var stderr = p.StandardError.ReadToEndAsync(CancellationToken.None);
+            var stdout = p.StandardOutput.ReadToEndAsync();
+            var stderr = p.StandardError.ReadToEndAsync();
             try
             {
                 using (ct.Register(() => { try { if (!p.HasExited) p.Kill(true); } catch { } }))

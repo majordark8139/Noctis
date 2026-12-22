@@ -107,7 +107,7 @@ public sealed class MusicVideoAligner
 
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg could not be started");
         using var reg = timeout.Token.Register(() => { try { if (!p.HasExited) p.Kill(true); } catch { } });
-        var stderrTask = p.StandardError.ReadToEndAsync(timeout.Token);
+        var stderrTask = p.StandardError.ReadToEndAsync();
         var builder = new MusicVideoAlignment.EnvelopeBuilder();
         var bytes = new byte[64 * 1024];
         var carry = 0;
