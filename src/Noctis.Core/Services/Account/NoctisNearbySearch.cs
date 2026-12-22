@@ -101,5 +101,8 @@ internal static class NoctisNearbySearch
         b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168) || b[0] == 127;
 
     private static string Hex(string? fingerprint) =>
-        new((fingerprint ?? string.Empty).Where(char.IsAsciiHexDigit).Select(char.ToUpperInvariant).ToArray());
+        new((fingerprint ?? string.Empty).Where(IsAsciiHexDigit).Select(char.ToUpperInvariant).ToArray());
+
+    private static bool IsAsciiHexDigit(char c) =>
+        c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F');
 }

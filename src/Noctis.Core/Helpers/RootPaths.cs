@@ -27,7 +27,7 @@ public static class RootPaths
     public static bool IsDriveRelative(string? path) =>
         OperatingSystem.IsWindows()
         && path is { Length: >= 2 }
-        && char.IsAsciiLetter(path[0]) && path[1] == ':'
+        && IsAsciiLetter(path[0]) && path[1] == ':'
         && (path.Length == 2 || (path[2] != '\\' && path[2] != '/'));
 
     /// <summary>A drive-relative path (<see cref="IsDriveRelative"/>) as the path it always meant,
@@ -38,5 +38,7 @@ public static class RootPaths
         IsDriveRelative(path) ? path[..2] + Path.DirectorySeparatorChar + path[2..] : path;
 
     private static bool IsBareDrive(string path) =>
-        OperatingSystem.IsWindows() && path.Length == 2 && char.IsAsciiLetter(path[0]) && path[1] == ':';
+        OperatingSystem.IsWindows() && path.Length == 2 && IsAsciiLetter(path[0]) && path[1] == ':';
+
+    private static bool IsAsciiLetter(char c) => (uint)((c | 0x20) - 'a') <= ('z' - 'a');
 }
