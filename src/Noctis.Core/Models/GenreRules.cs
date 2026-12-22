@@ -110,7 +110,6 @@ public static class GenreRules
             songs++;
         }
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        var lookup = counts.GetAlternateLookup<ReadOnlySpan<char>>();
         // Every spelling met, for the per-song table (State: one ordinal ignore-case lookup a genre).
         var observed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (value, songs) in values)
@@ -119,7 +118,7 @@ public static class GenreRules
             {
                 observed.Add(part);
                 var name = s.ResolveAlias(part) ?? part;
-                ref var n = ref CollectionsMarshal.GetValueRefOrAddDefault(lookup, name, out _);
+                ref var n = ref CollectionsMarshal.GetValueRefOrAddDefault(counts, name, out _);
                 n += songs;
             }
         }
@@ -346,14 +345,11 @@ public static class GenreRules
         /// Once picked, every name met resolves to its pick, so ignoring case is enough.</summary>
         public readonly bool LooseSame;
         private readonly Dictionary<string, string>? _map;
-        private readonly Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> _mapLookup;
         // The rules then the spellings, folded into one table: one lookup a genre (the hot path).
         private readonly Dictionary<string, string>? _shown;
-        private readonly Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> _shownLookup;
         // Every spelling met → what it shows as, ignoring case only: the BCL's fast comparer on
         // the per-song path; the table above (hyphens and spaces ignored) only for a name not met.
         private readonly Dictionary<string, string>? _shownCi;
-        private readonly Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> _shownCiLookup;
 
         public bool IsEmpty => _map == null && !MergeSpellings;
 
@@ -371,7 +367,6 @@ public static class GenreRules
                 // Each name straight to where its chain ends (A→B, B→C: A→C).
                 _map = new Dictionary<string, string>(aliases.Count, Comparer);
                 foreach (var a in aliases) _map[a.From] = Follow(aliases, a.From, Comparer);
-                _mapLookup = _map.GetAlternateLookup<ReadOnlySpan<char>>();
             }
             if (_map == null && Spellings == null) return;
             _shown = new Dictionary<string, string>((Spellings?.Count ?? 0) + (_map?.Count ?? 0), Comparer);
@@ -386,7 +381,6 @@ public static class GenreRules
                     _shown[from] = Spellings != null && Spellings.TryGetValue(to, out var spelled) ? spelled : to;
                 }
             }
-            _shownLookup = _shown.GetAlternateLookup<ReadOnlySpan<char>>();
             if (!mergeSpellings)
             {
                 _shownCi = _shown;
@@ -395,21 +389,22 @@ public static class GenreRules
             {
                 _shownCi = new Dictionary<string, string>(Observed.Count, StringComparer.OrdinalIgnoreCase);
                 foreach (var name in Observed)
-                    if (_shownLookup.TryGetValue(name, out var shown)) _shownCi[name] = shown;
+                    if (_shown.TryGetValue(name, out var shown)) _shownCi[name] = shown;
             }
-            if (_shownCi != null) _shownCiLookup = _shownCi.GetAlternateLookup<ReadOnlySpan<char>>();
         }
 
         /// <summary>The rule's end for <paramref name="name"/>, or null.</summary>
         public string? ResolveAlias(ReadOnlySpan<char> name)
-            => _map != null && _mapLookup.TryGetValue(name, out var to) ? to : null;
+            => _map != null && _map.TryGetValue(name.ToString(), out var to) ? to : null;
 
         /// <summary>What <paramref name="name"/> shows as, or null when it shows as itself.</summary>
         public string? Resolve(ReadOnlySpan<char> name)
         {
-            if (_shownCi != null && _shownCiLookup.TryGetValue(name, out var known)) return known;
+            if (_shownCi == null && (!MergeSpellings || _shown == null)) return null;
+            var key = name.ToString();
+            if (_shownCi != null && _shownCi.TryGetValue(key, out var known)) return known;
             if (!MergeSpellings || _shown == null) return null;
-            return _shownLookup.TryGetValue(name, out var shown) ? shown : null;
+            return _shown.TryGetValue(key, out var shown) ? shown : null;
         }
 
         /// <summary>One genre under this configuration's comparison (two shown names).</summary>
@@ -417,9 +412,8 @@ public static class GenreRules
             => a.Equals(b, StringComparison.OrdinalIgnoreCase) || (LooseSame && LooseComparer.SpanEquals(a, b));
     }
 
-    /// <summary>Case-insensitive, ignoring hyphens, dashes and spaces ("Hip-Hop" = "hip hop").
-    /// Takes spans too, so a lookup never allocates.</summary>
-    internal sealed class LooseComparer : IEqualityComparer<string>, IAlternateEqualityComparer<ReadOnlySpan<char>, string>
+    /// <summary>Case-insensitive, ignoring hyphens, dashes and spaces ("Hip-Hop" = "hip hop").</summary>
+    internal sealed class LooseComparer : IEqualityComparer<string>
     {
         public static readonly LooseComparer Instance = new();
 
