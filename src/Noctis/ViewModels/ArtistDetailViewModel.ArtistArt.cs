@@ -64,6 +64,10 @@ public partial class ArtistDetailViewModel
     /// <summary>Whether the user has pinned a custom logo file for this artist.</summary>
     [ObservableProperty] private bool _hasCustomArtistLogo;
 
+    /// <summary>Adaptive logo height ceiling: wide wordmarks stay sleek (64px) while square or tall
+    /// emblems (e.g. Joji, J. Cole) grow up to 128px so they carry matching visual weight.</summary>
+    [ObservableProperty] private double _artistLogoMaxHeight = 64;
+
     /// <summary>
     /// Shows the logo: a user-picked custom logo first (never overwritten by online sources),
     /// else Apple Music's cached one at once when it is the first source, else each source in
@@ -98,7 +102,7 @@ public partial class ArtistDetailViewModel
         _artistLogoCts = cts;
         if (order[0] == ArtistArtSources.Apple && fetcher!.CachedLogo(Artist.Id) is { } cached)
         {
-            ShowLogo(new ShownLogo(cached.Path, cached.Color, true, null));
+            ShowLogo(new ShownLogo(cached.Path, cached.Color, true, null, MaxHeight: LogoMaxHeight(cached.Path)));
             ArtistLogoTask = Task.CompletedTask;
             return;
         }
@@ -109,9 +113,9 @@ public partial class ArtistDetailViewModel
     {
         try
         {
-            var (trimmed, ink) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path)), ct);
+            var (trimmed, ink, maxHeight) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path), LogoMaxHeight(path)), ct);
             if (ct.IsCancellationRequested) return;
-            ShowLogo(new ShownLogo(path, ink, true, null), invalidate: trimmed);
+            ShowLogo(new ShownLogo(path, ink, true, null, Invalidate: trimmed, MaxHeight: maxHeight), invalidate: trimmed);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
@@ -131,9 +135,9 @@ public partial class ArtistDetailViewModel
         if (string.IsNullOrEmpty(path)) return;
         _artistLogoCts?.Cancel();
         _artistLogoCts = null;
-        var ink = await Task.Run(() => LogoInk(path));
+        var (ink, maxHeight) = await Task.Run(() => (LogoInk(path), LogoMaxHeight(path)));
         HasCustomArtistLogo = true;
-        ShowLogo(new ShownLogo(path, ink, true, null), invalidate: true);
+        ShowLogo(new ShownLogo(path, ink, true, null, MaxHeight: maxHeight), invalidate: true);
     }
 
     /// <summary>Removes the user-picked custom logo and lets the automatic sources take over again.</summary>
@@ -246,9 +250,9 @@ public partial class ArtistDetailViewModel
     }
 
     /// <summary>A logo on screen: the file, its ink ("rrggbb"), whether it may be drawn in
-    /// another ink, the service it came from (null for Apple Music), and whether the cache entry
-    /// should be dropped first (e.g. replaced or trimmed in place).</summary>
-    private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit, bool Invalidate = false);
+    /// another ink, the service it came from (null for Apple Music), whether the cache entry
+    /// should be dropped first (e.g. replaced or trimmed in place), and its height cap.</summary>
+    private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit, bool Invalidate = false, double MaxHeight = 64);
 
     private void ShowLogo(ShownLogo? logo, bool invalidate = false)
     {
@@ -260,12 +264,25 @@ public partial class ArtistDetailViewModel
         }
         _artistLogoMayRecolour = logo?.MayRecolour ?? true;
         _logoCredit = logo?.Credit;
+        ArtistLogoMaxHeight = logo?.MaxHeight ?? 64;
         ArtistLogoColor = logo?.Color;
         ArtistLogoPath = logo?.Path;
         OnPropertyChanged(nameof(HasArtistLogo));
         OnPropertyChanged(nameof(ArtistLogoTint));
         UpdateHeroArtCredit();
     }
+
+    internal static double LogoMaxHeight(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return 64;
+        var aspect = (double)width / height;
+        if (aspect >= 2.8) return 64;
+        if (aspect <= 1.2) return 128;
+        return Math.Round(64 + (2.8 - aspect) / (2.8 - 1.2) * 64);
+    }
+
+    internal static double LogoMaxHeight(string path) =>
+        PixelSize(path) is { } px ? LogoMaxHeight(px.Width, px.Height) : 64;
 
     private async Task FetchArtistLogoAsync(IReadOnlyList<string> order, Task after, CancellationToken ct)
     {
@@ -307,15 +324,17 @@ public partial class ArtistDetailViewModel
         }
         var id = Artist.Id;
         var logo = await Task.Run(() => fetcher.FetchLogoAsync(id, ct), ct);
-        return logo == null ? null : new ShownLogo(logo.Path, logo.Color, true, null);
+        if (logo == null) return null;
+        var maxHeight = await Task.Run(() => LogoMaxHeight(logo.Path), ct);
+        return new ShownLogo(logo.Path, logo.Color, true, null, MaxHeight: maxHeight);
     }
 
     private async Task<ShownLogo?> ThirdPartyLogoAsync(ArtistArtProvider provider, CancellationToken ct)
     {
         var art = await ThirdPartyArtAsync(provider, ct);
         if (art?.LogoPath is not { } path) return null;
-        var (trimmed, ink) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path)), ct);
-        return new ShownLogo(path, ink, provider != ArtistArtProvider.TheAudioDb, ServiceName(provider), Invalidate: trimmed);
+        var (trimmed, ink, maxHeight) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path), LogoMaxHeight(path)), ct);
+        return new ShownLogo(path, ink, provider != ArtistArtProvider.TheAudioDb, ServiceName(provider), Invalidate: trimmed, MaxHeight: maxHeight);
     }
 
     /// <summary>The service's art for this artist: the cache, else a lookup (by the MusicBrainz id
