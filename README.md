@@ -104,6 +104,9 @@ winget install heartached.Noctis
 # Scoop (add the bucket once, then install)
 scoop bucket add extras
 scoop install extras/noctis
+
+# Chocolatey (in a terminal run as administrator)
+choco install noctis
 ```
 
 The Scoop package keeps its library and settings in Scoop's `persist\noctis\data`
@@ -143,69 +146,75 @@ problems on that repository.
 
 ---
 
-## Features
+<h2 align="center">Features</h2>
 
-### Sound
+<table>
+<tr>
+<td width="50%" valign="top" align="center">
 
-- [x] Plays FLAC, ALAC, WAV, AIFF, APE, WavPack, MP3, AAC, OGG, Opus, WMA, M4A and M4B audiobooks
-- [x] Bit-perfect WASAPI Exclusive Mode audio transport directly to DAC hardware with exact format verification & auto sample-rate matching
-- [x] Dedicated hardware Stop button that resets playback and immediately frees exclusive DAC locks for other applications
-- [x] Configurable Stop button display toggle in Player Island settings (with optional Exclusive-Mode-only display)
-- [x] Interactive draggable Parametric EQ curve with presets, and a saved preset per track if you want one
-- [x] Gapless playback, crossfade and AutoMix transitions
-- [x] ReplayGain and Sound Check volume leveling
-- [x] Automatic BPM and musical key detection
-- [x] Track Radio and Autoplay keep the music going when the queue runs out
-- [x] Batch converter between formats (ffmpeg)
-- [x] Audio CD playback
-- [x] Multi-channel upmix, and pitch shift independent of playback speed
-- [x] Spectrogram window (with lossless source verification) and an audio visualizer (Bars, Mirror, Wave)
+**Playback**
 
-### Library
+- **Plays almost anything** — FLAC, ALAC, WAV, AIFF, APE, WavPack, MP3, AAC, OGG, Opus, WMA and more, plus audio CDs.
+- **Bit-perfect exclusive output** on Windows, at each track's own sample rate.
+- **Gapless playback with true crossfade**, adjustable 1–12s.
+- **AutoMix** — blends one song into the next using tempo and key.
+- **ReplayGain** — track, album or auto, with a built-in loudness scanner.
+- **Equalizer** — up to 10 bands, 18 presets and a curve you can drag.
+- **Playback speed and pitch** control.
+- **Sleep timer** — with a fade out at the end.
+- **Mono audio** and **headphone surround**.
+- **Format converter** and **spectrogram** — with bundled Windows 7 `ffmpeg.exe` (`7.1-essentials`) ready out of the box (also powers waveforms, Discord animated GIF covers, music video sound alignment, and Wrapped video export).
+- **Dedicated Stop button** (Win7 fork) — resets playback and immediately frees exclusive DAC locks for other apps.
 
-- Songs, Albums, Artists, Folders and Playlists, with smart playlists and ratings
-- Tag editor with artwork and metadata search (Deezer, MusicBrainz, Apple Music)
-- Artist pages with `Video | Picture` toggle, top songs, latest release, biography, stat tiles, similar artists & **Not in Library** discovery tab
-- Duplicate finder (`Link & Save Space`), file organizer and a **Wishlist** for albums you don't own yet
-- Redesigned **Statistics** dashboard & multi-period **Noctis Wrap** (week, month, quarter, half-year, year, all time)
+**Library**
 
-### Lyrics
+- **Songs, Albums, Artists, Folders and Playlists** — with smart playlists and ratings.
+- **Tag editor** — artwork and metadata search from Deezer, MusicBrainz and Apple Music.
+- **Artist pages** — top songs, videos, biography and similar artists.
+- **Hi-Res Lossless badges** — bit depth and sample rate shown for every file.
+- **Duplicate finder and file organizer**, plus a **Wishlist** for albums you don't own yet.
+- **Playlist import and export** — M3U, CSV or JSON files, or a Deezer or TIDAL link.
+- **Command palette** — search the whole library with Ctrl+K.
+- **Listening stats** — with a Wrap for any period and a yearly Wrapped story you can save as a video.
 
-- Word-by-word karaoke lyrics, fetched automatically and kept offline
-- Reads LRC, word-level LRC, TTML and plain text
-- Lyrics editor, and Lyrics Studio to time lyrics on your own machine
-- Music videos and video backgrounds on the lyrics page
+**Privacy**
 
-### Look and feel
+- **No telemetry, analytics or ads**, and no account needed.
 
-- [x] Cover Flow browsing with Carousel, Cascade and Collage layouts
-- [x] Now Playing artwork as a CD, a vinyl record or a cassette
-- [x] Animated cover art, YouTube music videos & synced lyrics video backgrounds (with memory preloading)
-- [x] Ambient blurred backdrops on the lyrics page & persistent resizable docked Lyrics Panel
-- [x] Themes (including System light/dark), accent colors, plus a custom theme editor
-- [x] Liquid Glass translucent window mode
-- [x] Windows 7 SP1 native Aero Glass title bar with per-pixel Skia transparency
-- [x] Extended interface scaling options from 50% to 150% in 10% steps
-- [x] Resizable mini player (**`Classic`**, **`Pill`** progress ring, and **`Sleeve`** designs) with **`Lyrics below`**, proportional scaling, quick **`⋯`** menu, search, queue, volume, and karaoke lyrics (with zero-wedge rounded popups on Win7)
-- [x] Redesigned floating **Player Bar** & matching glass **Sidebar** (`Ctrl+B` / drag-to-resize) with expanding volume capsule, hover timeline, and **Spread Controls** option
-- [x] Kawarp warped background, album pages tinted from the cover, accent color that can follow the album art
-- [x] Settings organized into 13 searchable pages
+</td>
+<td width="50%" valign="top" align="center">
 
-### Connect
+**Lyrics**
 
-- **Stream from Jellyfin, Navidrome, Ampache or any Subsonic server** (multiple servers supported)
-- Share your own library with Subsonic apps, or self-host `noctis-server` ([guide](docs/SELF-HOSTING.md))
-- Sync favorites, ratings, play counts and playlists between two computers (Settings › Account & Devices)
-- Last.fm and ListenBrainz scrobbling (with exclusion rules), Discord Rich Presence (including paused cards & animated covers), hardware media keys (Win7 + Win10/11)
-- Plugins, with official ones a click away in Settings › Plugins
+- **Word-by-word karaoke lyrics** — fetched automatically and kept offline.
+- **Reads every common format** — LRC, word-level LRC, TTML and plain text.
+- **Lyrics editor and Lyrics Studio** — 3-step guided timing right on your own machine.
+- **Full screen lyrics** — with the cover's colors behind them and idle cursor auto-hide.
+- **Music videos** and video backgrounds on the lyrics page, lined up by sound (Win7 `yt-dlp` + cookie-less fallback).
 
-### Languages
+**Look and feel**
 
-English, Arabic, French, German, Japanese, Korean, Persian, Russian, Spanish, Turkish, Simplified Chinese and Traditional Chinese
+- **Themes and accent colors** — Dark, Gray, Midnight, Ink, Smoke, Light or System, a custom theme editor, Borders, Liquid Glass and **Windows 7 Aero Glass** title bar.
+- **Cover Flow and animated covers** — Colosseum `.gif` + Apple `.mp4` loops, plus vinyl, CD or cassette artwork you can drag like a DJ.
+- **Mini player** — `Classic`, `Pill`, and `Sleeve` designs with lyrics, queue, search, and proportional scaling.
+- **Tray icon** — close or minimize to the tray.
 
-<p align="center">
-  <img src="docs/images/discord.png" width="380" alt="Discord Rich Presence" />
-</p>
+**Connect**
+
+- **Stream from your server** — Jellyfin, Navidrome or any Subsonic server.
+- **Share your own library** with Subsonic apps, or self-host `noctis-server` ([guide](docs/SELF-HOSTING.md)).
+- **Sync between two computers** — favorites, ratings, play counts and playlists (Settings › Account & Devices).
+- **Scrobbling** to Last.fm and ListenBrainz, **Discord Rich Presence** (paused card timing + animated covers) and hardware media keys (Win7 + Win10/11).
+- **Plugins** — official ones a click away in Settings › Plugins.
+- **Local API** — other apps can read and control playback over HTTP ([docs](docs/LOCAL-API.md)).
+
+**Languages**
+
+English, Arabic, Dutch, French, German, Japanese, Korean, Persian, Russian, Spanish, Turkish, Simplified Chinese and Traditional Chinese
+
+</td>
+</tr>
+</table>
 
 ---
 
@@ -326,6 +335,25 @@ docker build -t noctis-server .
 
 - **For general upstream features, suggestions, or previous versions (v1.0.0 through v1.6.6):**
   Please visit the original upstream project by heartached at [heartached/Noctis Issues](https://github.com/heartached/Noctis/issues).
+
+---
+
+## Privacy
+
+No telemetry. No analytics. No crash reporting. No ads. No account needed.
+
+Noctis only goes online for the features that need it: checking GitHub for a new version, fetching lyrics, artwork and metadata for your music, and talking to the services you connect yourself (Last.fm, ListenBrainz, Discord, your own media server). Your library and your listening history stay on your computer.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). The application is in review, so current releases are not signed yet.
+
+- Committers and reviewers: [heartached](https://github.com/heartached)
+- Approvers: [heartached](https://github.com/heartached)
+
+Signed files are built from this repository by GitHub Actions, and every release is approved by hand. See [Privacy](#privacy) for what the app sends over the network.
 
 ---
 
