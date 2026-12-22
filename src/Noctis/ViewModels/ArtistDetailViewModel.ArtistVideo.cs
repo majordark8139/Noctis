@@ -257,17 +257,17 @@ public partial class ArtistDetailViewModel
     /// (owner 12-07: a white lettering left the plain name on a light theme, so the same artist's
     /// page looked different there).</summary>
     public bool HasArtistLogo => !string.IsNullOrEmpty(ArtistLogoPath) && HeroSurfaceColor != null
-        && (_artistLogoMayRecolour || LogoReadsOn(ArtistLogoColor, HeroSurfaceColor));
+        && (_artistLogoKeepOriginal || _artistLogoMayRecolour || LogoReadsOn(ArtistLogoColor, HeroSurfaceColor));
 
     /// <summary>
     /// The colour the lettering is drawn in instead of its own, or null to leave it as it is: its
     /// own colour (or one that is not known) does not read on the surface under the name
     /// (<see cref="LogoReadsOn"/>), a cream logo on the Light page or a black one on a dark page.
-    /// White on a dark surface, near black on a light one. The lettering is one flat colour on a
-    /// clear ground, so only the colour changes.
+    /// White on a dark surface, near black on a light one. Never applied to custom or multi-colour
+    /// / outlined logos (<c>_artistLogoKeepOriginal</c>).
     /// </summary>
     public Avalonia.Media.Color? ArtistLogoTint
-        => !HasArtistLogo || LogoReadsOn(ArtistLogoColor, HeroSurfaceColor) ? null
+        => !HasArtistLogo || _artistLogoKeepOriginal || LogoReadsOn(ArtistLogoColor, HeroSurfaceColor) ? null
             : ThemeDerivation.IsDarkSurface(HeroSurfaceColor!.Value) ? Avalonia.Media.Colors.White : LogoInkOnLight;
 
     /// <summary>The lettering on a light surface, when its own colour does not read there.</summary>

@@ -29,9 +29,12 @@ public partial class ArtistDetailViewModel
     internal Func<ArtistArtService?> ArtistArtServiceProvider { get; set; } = () => MetadataHelper.ArtistArt;
 
     /// <summary>The logo may be drawn in another ink where its own does not read (Apple Music's
-    /// and fanart.tv's). TheAudioDB's terms ask for logos "as is": one that does not read leaves
-    /// the name.</summary>
+    /// and flat single-colour fanart.tv ones). TheAudioDB's terms ask for logos "as is".</summary>
     private bool _artistLogoMayRecolour = true;
+
+    /// <summary>True for user-picked custom logos and multi-colour / outlined fanart.tv logos:
+    /// draw them exactly as-is and never flatten them into a single-colour silhouette.</summary>
+    private bool _artistLogoKeepOriginal;
 
     /// <summary>Where the logo and the third-party wide image came from ("From fanart.tv"), for
     /// their tooltip; null for Apple Music's own.</summary>
@@ -115,7 +118,7 @@ public partial class ArtistDetailViewModel
         {
             var (trimmed, ink, maxHeight) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path), LogoMaxHeight(path)), ct);
             if (ct.IsCancellationRequested) return;
-            ShowLogo(new ShownLogo(path, ink, true, null, Invalidate: trimmed, MaxHeight: maxHeight), invalidate: trimmed);
+            ShowLogo(new ShownLogo(path, ink, false, null, Invalidate: trimmed, MaxHeight: maxHeight, KeepOriginal: true), invalidate: trimmed);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
@@ -137,7 +140,7 @@ public partial class ArtistDetailViewModel
         _artistLogoCts = null;
         var (ink, maxHeight) = await Task.Run(() => (LogoInk(path), LogoMaxHeight(path)));
         HasCustomArtistLogo = true;
-        ShowLogo(new ShownLogo(path, ink, true, null, MaxHeight: maxHeight), invalidate: true);
+        ShowLogo(new ShownLogo(path, ink, false, null, MaxHeight: maxHeight, KeepOriginal: true), invalidate: true);
     }
 
     /// <summary>Removes the user-picked custom logo and lets the automatic sources take over again.</summary>
@@ -251,8 +254,10 @@ public partial class ArtistDetailViewModel
 
     /// <summary>A logo on screen: the file, its ink ("rrggbb"), whether it may be drawn in
     /// another ink, the service it came from (null for Apple Music), whether the cache entry
-    /// should be dropped first (e.g. replaced or trimmed in place), and its height cap.</summary>
-    private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit, bool Invalidate = false, double MaxHeight = 64);
+    /// should be dropped first (e.g. replaced or trimmed in place), its height cap, and whether
+    /// its original colours/outline must never be flattened into a single-colour silhouette.</summary>
+    private sealed record ShownLogo(string Path, string? Color, bool MayRecolour, string? Credit,
+        bool Invalidate = false, double MaxHeight = 64, bool KeepOriginal = false);
 
     private void ShowLogo(ShownLogo? logo, bool invalidate = false)
     {
@@ -263,6 +268,7 @@ public partial class ArtistDetailViewModel
             ArtistLogoPath = null;
         }
         _artistLogoMayRecolour = logo?.MayRecolour ?? true;
+        _artistLogoKeepOriginal = logo?.KeepOriginal ?? false;
         _logoCredit = logo?.Credit;
         ArtistLogoMaxHeight = logo?.MaxHeight ?? 64;
         ArtistLogoColor = logo?.Color;
@@ -333,8 +339,9 @@ public partial class ArtistDetailViewModel
     {
         var art = await ThirdPartyArtAsync(provider, ct);
         if (art?.LogoPath is not { } path) return null;
-        var (trimmed, ink, maxHeight) = await Task.Run(() => (TrimLogoFileInPlace(path), LogoInk(path), LogoMaxHeight(path)), ct);
-        return new ShownLogo(path, ink, provider != ArtistArtProvider.TheAudioDb, ServiceName(provider), Invalidate: trimmed, MaxHeight: maxHeight);
+        var (trimmed, analysis, maxHeight) = await Task.Run(() => (TrimLogoFileInPlace(path), AnalyzeLogo(path), LogoMaxHeight(path)), ct);
+        return new ShownLogo(path, analysis.Ink, provider != ArtistArtProvider.TheAudioDb, ServiceName(provider),
+            Invalidate: trimmed, MaxHeight: maxHeight, KeepOriginal: analysis.KeepOriginal);
     }
 
     /// <summary>The service's art for this artist: the cache, else a lookup (by the MusicBrainz id
@@ -361,29 +368,45 @@ public partial class ArtistDetailViewModel
 
     /// <summary>A logo's ink: the mean colour of its pixels at least a quarter opaque, weighted
     /// by their opacity, as "rrggbb"; null when it cannot be read or has no ink.</summary>
-    internal static string? LogoInk(string path)
+    internal static string? LogoInk(string path) => AnalyzeLogo(path).Ink;
+
+    /// <summary>Reads a logo's mean ink colour and whether it is multi-colour or two-tone/outlined
+    /// (e.g. black lettering with a white outline or coloured accents) so auto-tint never flattens
+    /// it into a solid white/black silhouette.</summary>
+    internal static (string? Ink, bool KeepOriginal) AnalyzeLogo(string path)
     {
         try
         {
             using var bitmap = SkiaSharp.SKBitmap.Decode(path);
-            if (bitmap == null || bitmap.Width == 0 || bitmap.Height == 0) return null;
+            if (bitmap == null || bitmap.Width == 0 || bitmap.Height == 0) return (null, false);
             double r = 0, g = 0, b = 0, w = 0;
+            int total = 0, bright = 0, dark = 0, colored = 0;
             var step = Math.Max(1, (int)Math.Sqrt((double)bitmap.Width * bitmap.Height / 40000));
             for (var y = 0; y < bitmap.Height; y += step)
                 for (var x = 0; x < bitmap.Width; x += step)
                 {
                     var c = bitmap.GetPixel(x, y);
                     if (c.Alpha < 64) continue;
+                    total++;
+                    var lum = 0.2126 * c.Red + 0.7152 * c.Green + 0.0722 * c.Blue;
+                    if (lum >= 200) bright++;
+                    else if (lum <= 60) dark++;
+                    var maxC = Math.Max(c.Red, Math.Max(c.Green, c.Blue));
+                    var minC = Math.Min(c.Red, Math.Min(c.Green, c.Blue));
+                    if (maxC - minC >= 40) colored++;
                     var a = c.Alpha / 255.0;
                     r += c.Red * a; g += c.Green * a; b += c.Blue * a; w += a;
                 }
-            if (w <= 0) return null;
-            return $"{(int)Math.Round(r / w):x2}{(int)Math.Round(g / w):x2}{(int)Math.Round(b / w):x2}";
+            if (w <= 0 || total == 0) return (null, false);
+            var ink = $"{(int)Math.Round(r / w):x2}{(int)Math.Round(g / w):x2}{(int)Math.Round(b / w):x2}";
+            var keepOriginal = (double)colored / total >= 0.02
+                || ((double)bright / total >= 0.05 && (double)dark / total >= 0.05);
+            return (ink, keepOriginal);
         }
         catch (Exception ex)
         {
             DebugLog.Write("Artist", $"Reading a logo's colour failed: {ex.GetType().Name}");
-            return null;
+            return (null, false);
         }
     }
 
