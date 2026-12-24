@@ -135,7 +135,8 @@ public partial class MainWindow
         SyncCaptionGlyphs();
         if (extend || _lastTitleBarLog.Length > 0)
         {
-            var diag = $"style={style}, state={WindowState}, merged={layout.Merged}, aero={Win7AeroGlassBridge.IsDwmCompositionEnabled()}, offscreen={OffScreenMargin}, deco={WindowDecorationMargin}";
+            var geom = WindowTitleBar.DescribeWin32Geometry(this);
+            var diag = $"style={style}, state={WindowState}, merged={layout.Merged}, aero={Win7AeroGlassBridge.IsDwmCompositionEnabled()}, offscreen={OffScreenMargin}, deco={WindowDecorationMargin}, {geom}";
             if (diag != _lastTitleBarLog)
             {
                 _lastTitleBarLog = diag;

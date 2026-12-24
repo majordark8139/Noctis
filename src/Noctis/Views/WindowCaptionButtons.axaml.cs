@@ -107,13 +107,18 @@ public partial class WindowCaptionButtons : UserControl
 
     private void OnMinimizeClick(object? sender, RoutedEventArgs e)
     {
-        if (_window != null) _window.WindowState = WindowState.Minimized;
+        if (_window == null) return;
+        if (!Noctis.Helpers.WindowTitleBar.TrySendSysCommand(_window, Noctis.Helpers.WindowTitleBar.SysCmdMinimize))
+            _window.WindowState = WindowState.Minimized;
     }
 
     private void OnMaximizeClick(object? sender, RoutedEventArgs e)
     {
-        if (_window != null)
-            _window.WindowState = _window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        if (_window == null) return;
+        var restore = _window.WindowState == WindowState.Maximized;
+        var cmd = restore ? Noctis.Helpers.WindowTitleBar.SysCmdRestore : Noctis.Helpers.WindowTitleBar.SysCmdMaximize;
+        if (!Noctis.Helpers.WindowTitleBar.TrySendSysCommand(_window, cmd))
+            _window.WindowState = restore ? WindowState.Normal : WindowState.Maximized;
     }
 
     private void OnCloseClick(object? sender, RoutedEventArgs e) => _window?.Close();

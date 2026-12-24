@@ -146,14 +146,28 @@ public static class WindowTitleBar
     public static bool GetIsMerged(Control c) => c.GetValue(IsMergedProperty);
     public static void SetIsMerged(Control c, bool value) => c.SetValue(IsMergedProperty, value);
 
-    // ── Windows: keep Close in the system menu + native WM_NCHITTEST for Avalonia 11 ──
+    // ── Windows: keep Close in the system menu + native WM_NCCALCSIZE / WM_NCHITTEST / system menu ──
 
     private const uint WM_WINDOWPOSCHANGED = 0x0047;
+    private const uint WM_NCCALCSIZE = 0x0083;
     private const uint WM_NCHITTEST = 0x0084;
+    private const uint WM_NCRBUTTONUP = 0x00A5;
+    private const uint WM_SYSCOMMAND = 0x0112;
     private const uint WM_INITMENU = 0x0116;
+    private const uint SWP_FRAMECHANGED = 0x0020;
+    private const uint SC_SIZE = 0xF000;
+    private const uint SC_MOVE = 0xF010;
+    private const uint SC_MINIMIZE = 0xF020;
+    private const uint SC_MAXIMIZE = 0xF030;
     private const uint SC_CLOSE = 0xF060;
+    private const uint SC_RESTORE = 0xF120;
     private const uint MF_BYCOMMAND = 0x0;
     private const uint MF_ENABLED = 0x0;
+    private const uint MF_GRAYED = 0x1;
+    private const uint TPM_LEFTBUTTON = 0x0000;
+    private const uint TPM_RIGHTBUTTON = 0x0002;
+    private const uint TPM_RETURNCMD = 0x0100;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const int HTCLIENT = 1;
     private const int HTCAPTION = 2;
     private const int SM_CXSIZEFRAME = 32;
@@ -169,6 +183,36 @@ public static class WindowTitleBar
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NCCALCSIZE_PARAMS
+    {
+        public RECT rgrc0;
+        public RECT rgrc1;
+        public RECT rgrc2;
+        public IntPtr lppos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WINDOWPOS
+    {
+        public IntPtr hwnd;
+        public IntPtr hwndInsertAfter;
+        public int x;
+        public int y;
+        public int cx;
+        public int cy;
+        public uint flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
 
@@ -179,7 +223,25 @@ public static class WindowTitleBar
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern uint TrackPopupMenuEx(IntPtr hMenu, uint fuFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     /// <summary>
     /// Avalonia greys out Close in the window's system menu whenever it extends the client area
@@ -197,6 +259,12 @@ public static class WindowTitleBar
         {
             if (ReenablesCloseOn(msg) && merged())
             {
+                if (msg == WM_WINDOWPOSCHANGED && lParam != IntPtr.Zero)
+                {
+                    var pos = Marshal.PtrToStructure<WINDOWPOS>(lParam);
+                    if ((pos.flags & SWP_FRAMECHANGED) == 0)
+                        return IntPtr.Zero;
+                }
                 try { EnableMenuItem(GetSystemMenu(hWnd, false), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED); }
                 catch (Exception) { /* never break the window procedure */ }
             }
@@ -204,12 +272,45 @@ public static class WindowTitleBar
         });
     }
 
+    /// <summary>Sends a native Win32 system command (SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE) so
+    /// Windows 7 DWM runs its smooth Aero zoom animation identically to real caption buttons.</summary>
+    public static bool TrySendSysCommand(Window window, uint command)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        if (window.TryGetPlatformHandle()?.Handle is not { } hwnd || hwnd == IntPtr.Zero) return false;
+        try { return PostMessage(hwnd, WM_SYSCOMMAND, (IntPtr)command, IntPtr.Zero); }
+        catch { return false; }
+    }
+
+    public const uint SysCmdMinimize = SC_MINIMIZE;
+    public const uint SysCmdMaximize = SC_MAXIMIZE;
+    public const uint SysCmdRestore = SC_RESTORE;
+
+    /// <summary>Compact Win32 window geometry line for diagnostics.</summary>
+    internal static string DescribeWin32Geometry(Window window)
+    {
+        if (!OperatingSystem.IsWindows()) return "";
+        if (window.TryGetPlatformHandle()?.Handle is not { } hwnd || hwnd == IntPtr.Zero) return "hwnd=0";
+        try
+        {
+            var zoomed = IsZoomed(hwnd);
+            GetWindowRect(hwnd, out var wr);
+            GetClientRect(hwnd, out var cr);
+            return $"zoomed={zoomed}, wr=({wr.Left},{wr.Top},{wr.Right},{wr.Bottom}), cr=({cr.Right}x{cr.Bottom})";
+        }
+        catch { return "win32err"; }
+    }
+
     /// <summary>
-    /// Avalonia 11.3.18 has no WindowDecorationProperties.ElementRole hit-test, so handle
-    /// WM_NCHITTEST directly while the title bar is merged: empty drag bands return HTCAPTION
-    /// (native drag, double-click maximize, Aero Snap, right-click system menu), caption buttons
-    /// and top-bar controls return HTCLIENT (so hover/clicks always reach Avalonia), and outer
-    /// frame pixels in Normal state fall through to native Windows resize borders.
+    /// Avalonia 11.3.18 has no WindowDecorationProperties.ElementRole hit-test and does not
+    /// automatically trim the 7–8 px off-screen frame when maximized on Windows 7.
+    /// - WM_NCCALCSIZE (when maximized): clamps the client rect to the monitor work area so zero
+    ///   pixels clip off any edge at any Interface Size, while leaving Normal state untouched.
+    /// - WM_NCHITTEST: empty drag bands return HTCAPTION (native drag, double-click maximize,
+    ///   Aero Snap); caption buttons and top-bar controls return HTCLIENT; Normal outer frame
+    ///   pixels fall through to native Windows resize borders.
+    /// - WM_NCRBUTTONUP on HTCAPTION: explicitly shows the native Windows system menu
+    ///   (Restore / Move / Size / Minimize / Maximize / Close) right at the pointer.
     /// </summary>
     public static void InstallWin32HitTest(
         Window window,
@@ -220,44 +321,95 @@ public static class WindowTitleBar
         if (!OperatingSystem.IsWindows()) return;
         Win32Properties.AddWndProcHookCallback(window, (IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
         {
-            if (msg != WM_NCHITTEST || !isMerged())
+            if (!isMerged())
                 return IntPtr.Zero;
 
             try
             {
-                var lp = lParam.ToInt64();
-                var screenX = unchecked((short)(lp & 0xFFFF));
-                var screenY = unchecked((short)((lp >> 16) & 0xFFFF));
-
-                // Preserve native resize borders and corners when not maximized.
-                if (window.WindowState == WindowState.Normal && window.CanResize && GetWindowRect(hWnd, out var wr))
+                if (msg == WM_NCCALCSIZE && wParam != IntPtr.Zero && IsZoomed(hWnd))
                 {
-                    var rx = Math.Max(4, GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER));
-                    var ry = Math.Max(4, GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER));
-                    if (screenX < wr.Left + rx || screenX >= wr.Right - rx
-                        || screenY < wr.Top + ry || screenY >= wr.Bottom - ry)
+                    var monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+                    var mi = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+                    if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref mi))
+                    {
+                        var work = mi.rcWork;
+                        // Keep auto-hide taskbars reachable when work area equals full monitor.
+                        if (work.Left == mi.rcMonitor.Left && work.Top == mi.rcMonitor.Top
+                            && work.Right == mi.rcMonitor.Right && work.Bottom == mi.rcMonitor.Bottom)
+                        {
+                            work.Bottom -= 1;
+                        }
+                        var ncp = Marshal.PtrToStructure<NCCALCSIZE_PARAMS>(lParam);
+                        ncp.rgrc0 = work;
+                        Marshal.StructureToPtr(ncp, lParam, false);
+                        handled = true;
                         return IntPtr.Zero;
+                    }
                 }
 
-                var dip = window.PointToClient(new PixelPoint(screenX, screenY));
-                if (!double.IsFinite(dip.X) || !double.IsFinite(dip.Y) || dip.X < 0 || dip.Y < 0)
-                    return IntPtr.Zero;
-
-                var band = Math.Max(getBandHeight(), 48);
-                if (dip.Y > band + 16)
-                    return IntPtr.Zero;
-
-                var hit = window.InputHitTest(dip) as Visual;
-                if (isDragElement(hit))
+                if (msg == WM_NCRBUTTONUP && wParam.ToInt64() == HTCAPTION)
                 {
-                    handled = true;
-                    return (IntPtr)HTCAPTION;
+                    var menu = GetSystemMenu(hWnd, false);
+                    if (menu != IntPtr.Zero)
+                    {
+                        var zoomed = IsZoomed(hWnd);
+                        var canResize = window.CanResize;
+                        EnableMenuItem(menu, SC_RESTORE, MF_BYCOMMAND | (zoomed ? MF_ENABLED : MF_GRAYED));
+                        EnableMenuItem(menu, SC_MOVE, MF_BYCOMMAND | (!zoomed ? MF_ENABLED : MF_GRAYED));
+                        EnableMenuItem(menu, SC_SIZE, MF_BYCOMMAND | (!zoomed && canResize ? MF_ENABLED : MF_GRAYED));
+                        EnableMenuItem(menu, SC_MINIMIZE, MF_BYCOMMAND | MF_ENABLED);
+                        EnableMenuItem(menu, SC_MAXIMIZE, MF_BYCOMMAND | (!zoomed && canResize ? MF_ENABLED : MF_GRAYED));
+                        EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+
+                        var lp = lParam.ToInt64();
+                        var screenX = unchecked((short)(lp & 0xFFFF));
+                        var screenY = unchecked((short)((lp >> 16) & 0xFFFF));
+                        var cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON,
+                            screenX, screenY, hWnd, IntPtr.Zero);
+                        if (cmd != 0)
+                            PostMessage(hWnd, WM_SYSCOMMAND, (IntPtr)cmd, IntPtr.Zero);
+                        handled = true;
+                        return IntPtr.Zero;
+                    }
                 }
 
-                if (dip.Y < band)
+                if (msg == WM_NCHITTEST)
                 {
-                    handled = true;
-                    return (IntPtr)HTCLIENT;
+                    var lp = lParam.ToInt64();
+                    var screenX = unchecked((short)(lp & 0xFFFF));
+                    var screenY = unchecked((short)((lp >> 16) & 0xFFFF));
+
+                    // Preserve native resize borders and corners when not maximized.
+                    if (!IsZoomed(hWnd) && window.CanResize && GetWindowRect(hWnd, out var wr))
+                    {
+                        var rx = Math.Max(4, GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER));
+                        var ry = Math.Max(4, GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER));
+                        if (screenX < wr.Left + rx || screenX >= wr.Right - rx
+                            || screenY < wr.Top + ry || screenY >= wr.Bottom - ry)
+                            return IntPtr.Zero;
+                    }
+
+                    var dip = window.PointToClient(new PixelPoint(screenX, screenY));
+                    if (!double.IsFinite(dip.X) || !double.IsFinite(dip.Y) || dip.X < 0 || dip.Y < 0)
+                        return IntPtr.Zero;
+
+                    var scale = Math.Max(1.0, UiScale.GetApplied(window));
+                    var band = Math.Max(getBandHeight(), 48) * scale;
+                    if (dip.Y > band + 16)
+                        return IntPtr.Zero;
+
+                    var hit = window.InputHitTest(dip) as Visual;
+                    if (isDragElement(hit))
+                    {
+                        handled = true;
+                        return (IntPtr)HTCAPTION;
+                    }
+
+                    if (dip.Y < band)
+                    {
+                        handled = true;
+                        return (IntPtr)HTCLIENT;
+                    }
                 }
             }
             catch
