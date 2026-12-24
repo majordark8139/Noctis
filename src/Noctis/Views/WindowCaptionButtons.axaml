@@ -9,9 +9,9 @@
     <!-- Settings › Appearance › Title Bar (Discord 12-15): the window's own buttons while its
          title bar is merged into the page (WindowTitleBar). No background: only the buttons take
          the pointer; the page's band around them is the window's drag area (TitleBarDragArea).
-         Each button carries its WindowDecorationProperties.ElementRole, so Windows hit-tests it
-         as its caption button: HTMAXBUTTON brings the Windows 11 snap layouts, and the pointer
-         is still passed on to the button for its hover and click. Not tab stops, like the
+         On Windows 7 / Avalonia 11, WindowTitleBar.InstallWin32HitTest keeps these buttons
+         as HTCLIENT for crisp hover/click while empty bands return HTCAPTION for native drag,
+         Aero Snap, double-click maximize, and the right-click system menu. Not tab stops, like the
          system's caption buttons: the keyboard has Alt+Space, Win+arrows and Alt+F4. -->
     <UserControl.Styles>
         <!-- Windows: Windows 11's caption buttons. Flat 46 × 32, a 10 px one-pixel glyph, a faint

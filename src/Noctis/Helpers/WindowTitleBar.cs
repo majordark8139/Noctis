@@ -145,19 +145,40 @@ public static class WindowTitleBar
     public static bool GetIsMerged(Control c) => c.GetValue(IsMergedProperty);
     public static void SetIsMerged(Control c, bool value) => c.SetValue(IsMergedProperty, value);
 
-    // ── Windows: keep Close in the system menu ──
+    // ── Windows: keep Close in the system menu + native WM_NCHITTEST for Avalonia 11 ──
 
     private const uint WM_WINDOWPOSCHANGED = 0x0047;
+    private const uint WM_NCHITTEST = 0x0084;
     private const uint WM_INITMENU = 0x0116;
     private const uint SC_CLOSE = 0xF060;
     private const uint MF_BYCOMMAND = 0x0;
     private const uint MF_ENABLED = 0x0;
+    private const int HTCLIENT = 1;
+    private const int HTCAPTION = 2;
+    private const int SM_CXSIZEFRAME = 32;
+    private const int SM_CYSIZEFRAME = 33;
+    private const int SM_CXPADDEDBORDER = 92;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
 
     [DllImport("user32.dll")]
     private static extern bool EnableMenuItem(IntPtr hMenu, uint uIDEnableItem, uint uEnable);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     /// <summary>
     /// Avalonia greys out Close in the window's system menu whenever it extends the client area
@@ -178,6 +199,71 @@ public static class WindowTitleBar
                 try { EnableMenuItem(GetSystemMenu(hWnd, false), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED); }
                 catch (Exception) { /* never break the window procedure */ }
             }
+            return IntPtr.Zero;
+        });
+    }
+
+    /// <summary>
+    /// Avalonia 11.3.18 has no WindowDecorationProperties.ElementRole hit-test, so handle
+    /// WM_NCHITTEST directly while the title bar is merged: empty drag bands return HTCAPTION
+    /// (native drag, double-click maximize, Aero Snap, right-click system menu), caption buttons
+    /// and top-bar controls return HTCLIENT (so hover/clicks always reach Avalonia), and outer
+    /// frame pixels in Normal state fall through to native Windows resize borders.
+    /// </summary>
+    public static void InstallWin32HitTest(
+        Window window,
+        Func<bool> isMerged,
+        Func<double> getBandHeight,
+        Func<Visual?, bool> isDragElement)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Win32Properties.AddWndProcHookCallback(window, (IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+        {
+            if (msg != WM_NCHITTEST || !isMerged())
+                return IntPtr.Zero;
+
+            try
+            {
+                var lp = lParam.ToInt64();
+                var screenX = unchecked((short)(lp & 0xFFFF));
+                var screenY = unchecked((short)((lp >> 16) & 0xFFFF));
+
+                // Preserve native resize borders and corners when not maximized.
+                if (window.WindowState == WindowState.Normal && window.CanResize && GetWindowRect(hWnd, out var wr))
+                {
+                    var rx = Math.Max(4, GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER));
+                    var ry = Math.Max(4, GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER));
+                    if (screenX < wr.Left + rx || screenX >= wr.Right - rx
+                        || screenY < wr.Top + ry || screenY >= wr.Bottom - ry)
+                        return IntPtr.Zero;
+                }
+
+                var dip = window.PointToClient(new PixelPoint(screenX, screenY));
+                if (!double.IsFinite(dip.X) || !double.IsFinite(dip.Y) || dip.X < 0 || dip.Y < 0)
+                    return IntPtr.Zero;
+
+                var band = Math.Max(getBandHeight(), 48);
+                if (dip.Y > band + 16)
+                    return IntPtr.Zero;
+
+                var hit = window.InputHitTest(dip) as Visual;
+                if (isDragElement(hit))
+                {
+                    handled = true;
+                    return (IntPtr)HTCAPTION;
+                }
+
+                if (dip.Y < band)
+                {
+                    handled = true;
+                    return (IntPtr)HTCLIENT;
+                }
+            }
+            catch
+            {
+                // Never break the window procedure during layout transitions or popup teardown.
+            }
+
             return IntPtr.Zero;
         });
     }

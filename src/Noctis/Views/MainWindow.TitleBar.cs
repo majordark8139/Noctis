@@ -4,10 +4,12 @@ using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Platform;
 using Avalonia.Styling;
 using Avalonia.VisualTree;
 using Noctis.Helpers;
 using Noctis.Models;
+using Noctis.Services;
 using Noctis.ViewModels;
 
 namespace Noctis.Views;
@@ -35,12 +37,19 @@ public partial class MainWindow
     private WindowTitleBar.Layout _titleBarLayout = WindowTitleBar.Layout.SystemBar;
     private readonly Dictionary<Control, double> _titleBarBaseTops = new();
     private bool _titleBarInitialized;
+    private bool _titleBarExtended;
+    private string _lastTitleBarLog = "";
 
     private void InitializeTitleBar()
     {
         if (DataContext is not MainWindowViewModel vm || _titleBarInitialized) return;
         _titleBarInitialized = true;
         WindowTitleBar.KeepCloseEnabled(this, () => _titleBarLayout.Merged);
+        WindowTitleBar.InstallWin32HitTest(
+            this,
+            () => _titleBarLayout.Merged,
+            () => _titleBarLayout.Band,
+            IsTitleBarElement);
 
         // The margins the layout moves, as the XAML has them (other code changes only their
         // left edge: SidebarResizeGrip, SidebarMotion).
@@ -63,9 +72,10 @@ public partial class MainWindow
         {
             if (e.Property == WindowStateProperty) ApplyTitleBar();
         };
-        // Avalonia 11 has no WindowDecorationProperties.ElementRole HTCAPTION hit-test, so handle
-        // dragging on merged title bar regions directly on all platforms.
-        AddHandler(PointerPressedEvent, OnTitleBarDragPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        // On Windows, WM_NCHITTEST (WindowTitleBar.InstallWin32HitTest) returns HTCAPTION for
+        // empty drag bands so dragging, double-click, Aero Snap, and the system menu are native.
+        if (!OperatingSystem.IsWindows())
+            AddHandler(PointerPressedEvent, OnTitleBarDragPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         ApplyTitleBar();
     }
 
@@ -88,8 +98,12 @@ public partial class MainWindow
         // already shows no buttons there; switching the frame at that moment would resize the
         // window under the full-screen change).
         var extend = style != TitleBarStyle.Default;
-        if (extend || !Win7AeroGlassBridge.IsWindows7OrLower)
+        if (extend || _titleBarExtended || !Win7AeroGlassBridge.IsWindows7OrLower)
         {
+            _titleBarExtended = extend;
+            ExtendClientAreaChromeHints = extend
+                ? ExtendClientAreaChromeHints.NoChrome
+                : ExtendClientAreaChromeHints.Default;
             ExtendClientAreaTitleBarHeightHint = extend
                 ? (style == TitleBarStyle.Mac ? WindowTitleBar.MacBand : WindowTitleBar.WindowsBand)
                 : -1;
@@ -119,6 +133,15 @@ public partial class MainWindow
             if (m.Top != top) control.Margin = new Thickness(m.Left, top, m.Right, m.Bottom);
         }
         SyncCaptionGlyphs();
+        if (extend || _lastTitleBarLog.Length > 0)
+        {
+            var diag = $"style={style}, state={WindowState}, merged={layout.Merged}, aero={Win7AeroGlassBridge.IsDwmCompositionEnabled()}, offscreen={OffScreenMargin}, deco={WindowDecorationMargin}";
+            if (diag != _lastTitleBarLog)
+            {
+                _lastTitleBarLog = diag;
+                DebugLog.Write("TitleBar", diag);
+            }
+        }
     }
 
     /// <summary>Over the lyrics page the Windows glyphs take the lyrics' own text colour (white on
